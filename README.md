@@ -6,12 +6,60 @@ players who join it, all in one systemd user unit per run. Every player is a pro
 (mineflayer; one Node process holds all bots of a run). For screenshots, video, and Groovy recipes
 the host has one real Minecraft client, the camera (DebugBridge mod, rendered off-screen on a
 virtual display), which runs borrow in turn: it replaces a player's bot for a picture or a
-sequence and hands the player back. Nothing else is shared: the server is not connected to any network, nobody else can join it, no Minecraft account is needed, and the run
-directory is deleted when the run stops.
+sequence and hands the player back. Other clients on the same host can join over loopback.
+No Minecraft account is needed. The run directory is deleted when the run stops.
 
 The commands are built for AI test agents: compact, line-oriented output for chat, menus, items,
 and the HUD, plus screenshots, video, and logs as evidence. `mc-ai-e2e guide` prints everything an
 agent needs to drive a run; `mc-ai-e2e <command> --help` is the reference for every flag.
+
+## mc-ai-e2e and Plugwright
+
+Both tools test Paper plugins with Mineflayer bots. Use **mc-ai-e2e** for interactive
+debugging and visual checks in a real Minecraft client. Use **[Plugwright][pw]** for
+repeatable JavaScript or TypeScript regression suites in CI. Use **both** when you want to
+inspect the world or a player's inventory after a scripted test.
+
+| Task | mc-ai-e2e | Plugwright |
+|---|---|---|
+| Run tests | Drive a live run with CLI commands or group steps with `do` | Run named specs with hooks and fixtures through Gradle |
+| Choose a server | Start an isolated local Paper server with the jars under test | Run a [matrix of local and external environments][pw-env], including staging |
+| Restart locally | Refresh jars, show hash changes and reconnect players | Use `server.restart()` with an optional `whileStopped` hook, then `player.rejoin()` |
+| Click a menu item | Match ID, name and lore on one stack. Reject ambiguous clicks and recheck the slot before sending | Define a live locator with a predicate and click the first matching item |
+| Check player state | Wait for an inventory total with `expect --inv` or a position with `expect --near` | Use polling matchers such as `toContainItem`, `toHaveLore` and `toBeNear` |
+| Collect evidence | Capture screenshots, video and packets with the [camera](#the-camera). Record jar hashes and build commits | Inspect bot events, test failures and per-environment logs from matrix runs |
+| Report to CI | `do --report` writes JSON and JUnit XML with a result for each step | [JSON and JUnit XML reports][pw-reports] give a result for each test in each environment |
+
+### Using both on one server
+
+1. Start the run with `mc-ai-e2e up` as in the [workflow](#workflow). Read `run` and
+   `ports.server` from the JSON printed when the server is ready.
+2. Run Plugwright on the same host in [external mode][pw-external]. Connect to `127.0.0.1`
+   on `ports.server` with the run's Minecraft version. Under `accounts`, configure `pool` or
+   `autoRegister` (we used `pw_%s`) so each connected bot has a distinct offline name.
+   If a spec needs the console, use `ports.rcon` and pass the run's RCON password through
+   a Plugwright secret reference.
+3. After the bot disconnects, use its `botUsername` from Plugwright's JSON report as
+   `<name>` in `mc-ai-e2e player <run> add <name>`. Inspect the saved inventory with
+   `mc-ai-e2e inv <run> --as <name>`. Always finish with `mc-ai-e2e down <run>`.
+
+We tested this workflow on Paper 1.21.11 build 133 with the [MCCitiesNetwork fork at
+`60ac803`][pw-revision]. In the [example shop][pw-shop], a Plugwright bot spent one of
+64 emeralds. After rejoining through mc-ai-e2e, the buyer had one diamond and 63 emeralds,
+matching the server counts.
+
+In a separate chest test, each bot shift-clicked two paper tickets into its inventory.
+With the chest open, the server and mc-ai-e2e counted both tickets. Plugwright's
+[`toContainItem` matcher][pw-items] counted zero until the chest closed, then two.
+For this flow, close the chest before checking the player's inventory in Plugwright.
+
+[pw]: https://github.com/MCCitiesNetwork/plugwright
+[pw-revision]: https://github.com/MCCitiesNetwork/plugwright/tree/60ac803c59d56a186f00263cac59b74026bf902e
+[pw-env]: https://github.com/MCCitiesNetwork/plugwright/blob/60ac803c59d56a186f00263cac59b74026bf902e/docs/environments.mdx
+[pw-reports]: https://github.com/MCCitiesNetwork/plugwright/blob/60ac803c59d56a186f00263cac59b74026bf902e/docs/reports.mdx
+[pw-external]: https://github.com/MCCitiesNetwork/plugwright/blob/60ac803c59d56a186f00263cac59b74026bf902e/docs/external-servers.mdx
+[pw-shop]: https://github.com/MCCitiesNetwork/plugwright/blob/60ac803c59d56a186f00263cac59b74026bf902e/example_plugin/src/test/e2e/tests/shop.spec.ts
+[pw-items]: https://github.com/MCCitiesNetwork/plugwright/blob/60ac803c59d56a186f00263cac59b74026bf902e/runner-package/lib/matchers.ts#L135-L163
 
 ## For AI agents
 
