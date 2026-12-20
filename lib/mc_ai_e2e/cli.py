@@ -317,6 +317,9 @@ def create_run(a):
         die('--client and --no-client exclude each other', 2)
     if a.record and not a.client:
         die('--record films the real client: add --client', 2)
+    problem = common.cache_home_problem()
+    if problem:  # before anything is written into the cache home
+        die(problem)
     try:
         plan = [] if a.no_client else players.plan(a.player or [config['players']['default']],
                                                    client=a.client, op=a.op)
@@ -1777,6 +1780,8 @@ def cmd_doctor(a):
     checks.append(('Mesa llvmpipe', bool(llvm), llvm[0] if llvm else 'no swrast/gallium driver'))
     home = common.cache_home().resolve()
     checks.append(('cache on disk', not str(home).startswith(('/tmp', '/dev/shm')), str(home)))
+    problem = common.cache_home_problem(home)
+    checks.append(('cache is not a checkout', problem is None, problem or 'ok'))
     ok, missing = setup.ready_state(config)
     checks.append(('cache installed', ok, 'complete' if ok else 'missing ' + ', '.join(missing) + ' (run mc-ai-e2e setup)'))
     for name, good, detail in checks:

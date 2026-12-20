@@ -52,7 +52,8 @@ slots are held and whether a second slot would be admitted now.
 - Mesa's llvmpipe software renderer (the swrast or gallium driver)
 - Node 20 or newer, for the bot host (`lib/players/`) and the mcdev MCP client that talks to
   DebugBridge
-- A cache directory on disk, not under `/tmp` or `/dev/shm`
+- A cache directory on disk, not under `/tmp` or `/dev/shm`, and not a git checkout (keep the
+  harness clone elsewhere, such as `~/mc-ai-e2e`)
 
 The first `mc-ai-e2e setup` (or the first `up`) downloads the pinned tools into `~/.cache/mc-ai-e2e/`
 (or `$MC_AI_E2E_HOME`): PortableMC, ffmpeg, the camera's mods (DebugBridge, Fabric API, and
@@ -333,7 +334,10 @@ owns. It holds Xvfb, the client (Fabric with DebugBridge on port `camera.bridge_
 and Fabric Packet Logger; game dir
 `<cache>/camera/client/`) and its persistent MCP bridge, all in the unit's `client` cgroup leaf,
 and a small supervisor (`mc-ai-e2e _camera`, log `<cache>/camera/camera.log`, state
-`<cache>/camera/state.json`, control socket `camera.sock`).
+`<cache>/camera/state.json`, control socket `camera.sock`). `<cache>` is the cache home of the
+process that started the camera: the camera names its directory in `<runtime dir>/mc-ai-e2e/camera.json`,
+and runs from another cache home (`MC_AI_E2E_HOME`) use that camera, as it was configured by its
+starter, instead of looking in their own.
 
 - **Lease.** A run borrows the camera through a host-wide lease: an flock on
   `<runtime dir>/mc-ai-e2e/camera.lease.lock`, held by the run's own supervisor and naming the run,
@@ -425,7 +429,9 @@ with the measurement behind it.
 - **Heap.** `[paper] heap = "448M"` with `-Xms64M`, `-XX:+UseSerialGC`, C1 only, a fixed 32 MB
   young generation (`-Xmn32m`), and `-XX:MetaspaceSize=192m`. The heap grows only as far as it is
   used. Measured need: 320M bare, 384M with one large plugin, 448M with two large plugins;
-  256M fails while Paper loads its mappings. The small young generation is what makes a small
+  256M fails while Paper loads its mappings. Only the template boot in `setup` uses
+  `[paper] template_heap` (1G): Paper's first boot remaps the server while it starts, and 448M
+  runs out of heap there. The small young generation is what makes a small
   heap work: with the default ratio the old generation is smaller than a big plugin's live set,
   and start-up thrashes in full GCs (36 s became 94 to 173 s).
 - **Server files.** `[server_files."<path>"]` tables set dotted YAML keys in each run's copy of a

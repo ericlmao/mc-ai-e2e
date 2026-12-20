@@ -40,8 +40,44 @@ RECLAIM_PAUSE = 0.1
 
 
 # ---- paths -----------------------------------------------------------------------------------
+# The unit and the lease are host-wide, but the camera's files live under the cache home of the
+# process that started it. The running camera names that directory in <runtime>/camera.json, and
+# every caller (a run, the CLI) uses it, whatever its own MC_AI_E2E_HOME.
+def own_home():
+    return common.cache_home() / 'camera'
+
+
+def pointer_path():
+    return common.runtime_dir() / 'camera.json'
+
+
+def is_camera_pid(pid):
+    try:
+        return b'_camera' in Path(f'/proc/{int(pid)}/cmdline').read_bytes().split(b'\0')
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def running_home():
+    """The directory of the camera running on this host, or None when none runs."""
+    info = common.read_json(pointer_path()) or {}
+    if info.get('home') and is_camera_pid(info.get('pid')) and Path(info['home']).is_dir():
+        return Path(info['home'])
+    return None
+
+
+def publish(path):
+    common.write_json(pointer_path(), {'home': str(Path(path).resolve()), 'pid': os.getpid()})
+
+
+def unpublish():
+    """Remove the pointer if this process wrote it (a newer camera may have replaced it)."""
+    if (common.read_json(pointer_path()) or {}).get('pid') == os.getpid():
+        pointer_path().unlink(missing_ok=True)
+
+
 def home():
-    path = common.cache_home() / 'camera'
+    path = running_home() or own_home()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -207,7 +243,8 @@ def unit_active():
 def launch_unit(config, name):
     """Start the camera unit (the caller waits for it to become idle)."""
     conf, limits = config['camera'], config['limits']
-    d = home()
+    d = own_home()  # the camera it starts publishes this directory, never another camera's
+    d.mkdir(parents=True, exist_ok=True)
     common.write_json(d / 'config.json', config)
     common.write_json(d / 'request.json', {'name': name})
     for stale in ('state.json', 'allow.json'):
@@ -421,7 +458,9 @@ def clear_extras():
 
 class Camera:
     def __init__(self):
-        self.dir = home()
+        self.dir = own_home()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        publish(self.dir)
         self.config = common.read_json(self.dir / 'config.json')
         self.conf, self.client_conf = self.config['camera'], self.config['client']
         self.procs = {}
@@ -897,6 +936,7 @@ class Camera:
         for p in (control_path(), bridge_path()):
             p.unlink(missing_ok=True)
         self.save(state='stopped', stop_reason=self.stop_reason)
+        unpublish()  # last: until here runs from other cache homes see 'stopping' and wait
 
     def run(self):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

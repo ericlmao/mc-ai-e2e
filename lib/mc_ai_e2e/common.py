@@ -76,6 +76,17 @@ def cache_home():
     return Path(os.environ.get('MC_AI_E2E_HOME') or Path.home() / '.cache' / 'mc-ai-e2e')
 
 
+def cache_home_problem(home=None):
+    """Why the cache home cannot be used, or None. setup writes bin/, mods/, runs/ and more into
+    it, so it must not be a git checkout (of this harness or anything else)."""
+    home = Path(home or cache_home())
+    for marker in ('.git', 'bin/mc-ai-e2e', 'lib/mc_ai_e2e'):
+        if (home / marker).exists():
+            return (f'{home} is a source checkout ({marker} exists), not a cache: clone mc-ai-e2e '
+                    f'elsewhere, or set MC_AI_E2E_HOME to an empty directory')
+    return None
+
+
 def runs_dir():
     return cache_home() / 'runs'
 
