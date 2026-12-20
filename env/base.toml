@@ -30,6 +30,10 @@ api = "https://fill.papermc.io/v3/projects/paper/versions/{mc}/builds/{build}"
 # the heap only grows as far as it is used, so 448M costs a bare server nothing. A module manifest
 # may raise it (`heap`); the largest value of the run wins.
 heap = "448M"
+# Heap of the one template boot in `setup`: Paper's first boot remaps the server (ReobfServer) while
+# it starts, which needs more than a run (448M fails with an OutOfMemoryError). The larger of the two
+# is used; later boots of the template and of runs do not remap.
+template_heap = "1G"
 # C1 only: about 150 MB less resident and a little less idle CPU; a test server never needs C2.
 # -Xmn32m: a small fixed young generation. With the default ratio the old generation of a small
 # heap is smaller than a big plugin's live set and the server thrashes in full GCs (start-up went

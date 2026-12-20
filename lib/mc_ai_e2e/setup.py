@@ -294,6 +294,12 @@ def free_port():
         return s.getsockname()[1]
 
 
+def template_heap(paper):
+    """-Xmx of the template boot: the larger of `template_heap` and `heap`."""
+    heaps = [paper['heap']] + ([paper['template_heap']] if paper.get('template_heap') else [])
+    return max(heaps, key=common.size_mb)
+
+
 def build_template(config, build, jar, force=False):
     """Boot Paper once without plugins and stop it cleanly, leaving a warm server dir."""
     dest = template_dir(config, build)
@@ -313,7 +319,7 @@ def build_template(config, build, jar, force=False):
     tmp.mkdir()
     say(f'building server template {dest.name} (first Paper boot, about a minute)')
     log = open(part / 'boot.log', 'w')
-    proc = subprocess.Popen([java(), f'-Xmx{config["paper"]["heap"]}', *config['paper']['jvm_args'],
+    proc = subprocess.Popen([java(), f'-Xmx{template_heap(config["paper"])}', *config['paper']['jvm_args'],
                              f'-Djava.io.tmpdir={tmp}', '-jar', 'paper.jar', '--nogui'],
                             cwd=part, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 600
@@ -341,6 +347,9 @@ def setup(config, quiet_if_ready=False, refresh=False):
     """Install everything; return {'paper_build', 'paper_jar', 'template', 'paper'}. Serialised by
     flock. Without refresh, a complete cache is used as is: no API call and no download."""
     home = common.cache_home()
+    problem = common.cache_home_problem(home)
+    if problem:
+        raise SystemExit(f'setup: {problem}')
     home.mkdir(parents=True, exist_ok=True)
     with open(home / '.setup.lock', 'w') as lock:
         try:

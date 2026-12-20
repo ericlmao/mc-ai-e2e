@@ -12,6 +12,16 @@
   (exit 1 when the pack fails to load). The camera removes the pack and stops packet logging when
   a lease ends.
 - `selftest --client` checks both.
+- `setup` builds the server template with `[paper] template_heap` (1G): Paper's first boot remaps
+  the server while it starts and ran out of the 448M run heap.
+- `setup` and `up` refuse, and `doctor` reports, a cache home that is a source checkout (`.git`,
+  `bin/mc-ai-e2e`, `lib/mc_ai_e2e`); setup used to write its tools into it. Upgrading: a host
+  with the harness cloned at `~/.cache/mc-ai-e2e` moves that clone (for example to
+  `~/mc-ai-e2e`) or sets `MC_AI_E2E_HOME` to an empty directory.
+- The camera publishes its directory in `<runtime dir>/mc-ai-e2e/camera.json`; runs from another
+  cache home use the running camera, with the configuration, mods and client version it was
+  started with, instead of their own empty camera directory (once the running camera is one of
+  this version: an older camera publishes nothing).
 
 ## 0.2.0
 
