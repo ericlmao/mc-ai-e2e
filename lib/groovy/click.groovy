@@ -2,7 +2,8 @@
 // path (MultiPlayerGameMode.handleInventoryMouseClick), then wait for the server's answer to settle.
 def CT = java.type('net.minecraft.world.inventory.ClickType')
 // P.guard (a click by item, taken when it was selected): send only while that very menu is open
-// unchanged (window, title, state id) and the slot holds that stack; else answer stale, unsent.
+// unchanged (window, title, state id, menu size) and the slot, one of the menu's own (not the
+// player inventory's), holds that stack; else answer stale, unsent.
 def g = P.guard
 def CHANGED = 'the menu changed before the click was sent'
 def before = sync { screenInfo(false, false) }
@@ -18,8 +19,11 @@ def sent = sync {
     def s = mc.screen
     if (!isContainer(s)) return 'the menu closed before the click was sent'
     def m = s.getMenu(), slots = java.list(m.slots), i = g.slot as int
+    def own = { sl -> java.typeName(sl.container) != 'net.minecraft.world.entity.player.Inventory' }
     if (m.containerId != (g.containerId as int) || m.containerId != before.containerId || plain(s.getTitle()) != g.title
-        || g.revision == null || m.getStateId() != (g.revision as int) || i < 0 || i >= slots.size()) return CHANGED
+        || g.revision == null || m.getStateId() != (g.revision as int) || g.size == null
+        || slots.count { own(it) } != (g.size as int) || i < 0 || i >= (g.size as int) || i >= slots.size()
+        || !own(slots[i])) return CHANGED
     def now = itemInfo(slots[i].getItem(), false), want = g.item
     if (now == null || now.id != want.id || now.count != (want.count as int) || now.name != want.name
         || (now.lore ?: []) != (want.lore ?: [])) return "slot ${g.slot} changed before the click was sent"

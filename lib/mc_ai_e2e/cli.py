@@ -968,16 +968,24 @@ def pause(deadline):
 
 def click_item(a, driver, sel, timeout):
     """Wait for exactly one menu slot matching sel and click it once. More than one match fails
-    at once. The click carries a guard (the menu's window, title and revision and the stack) so
-    the driver sends it only into the menu it was selected in; one it proved unsent selects again.
-    The first look may click even with --timeout 0; a later one only before the deadline."""
-    deadline, first = time.monotonic() + timeout, True
+    at once. The click carries a guard (the menu's window, title, revision and size and the stack)
+    so the driver sends it only into the menu it was selected in; one it proved unsent selects
+    again. --timeout 0 is one look, which may click; with a positive timeout no look starts and
+    no click is sent once the deadline has passed."""
+    deadline, first, last = time.monotonic() + timeout, True, 'nothing seen'
+
+    def timed_out():
+        die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
     while True:
-        screen = driver.screen(revision=True)
-        if not first and time.monotonic() > deadline:
-            die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
+        if not first and time.monotonic() >= deadline:
+            timed_out()
         first = False
+        screen = driver.screen(revision=True)
         hits, last = sel.find(screen)
+        if timeout > 0 and time.monotonic() > deadline:
+            if hits:
+                last = f'slot {", ".join(str(r["idx"]) for r in hits[:10])} matched after the deadline'
+            timed_out()
         if len(hits) > 1:
             die(f'click: {len(hits)} menu slots match {sel.describe()} '
                 f'({", ".join(str(r["idx"]) for r in hits[:10])}{", ..." if len(hits) > 10 else ""}); '
@@ -985,7 +993,7 @@ def click_item(a, driver, sel, timeout):
         if hits:
             row = hits[0]
             guard = {'containerId': screen['containerId'], 'title': screen.get('title'),
-                     'revision': screen.get('revision'), 'slot': row['idx'],
+                     'revision': screen.get('revision'), 'size': screen.get('size'), 'slot': row['idx'],
                      'item': conditions.fingerprint(row['item'])}
             v = driver.click([click_mode(a, row['idx'])], guard=guard)
             if not v.get('stale'):
@@ -995,7 +1003,7 @@ def click_item(a, driver, sel, timeout):
                 return print(client.format_changes(v['before'], v['after']))
             last = f'{v["stale"]}; nothing clicked'
         if time.monotonic() >= deadline:
-            die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
+            timed_out()
         pause(deadline)
 
 

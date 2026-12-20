@@ -222,7 +222,7 @@ class ClickByItemTest(CliCase):
         code, out, err = self.drive(d, ['click', 'r1', '--name', '^Buy$', '--shift'])
         self.assertEqual(code, 0, err)
         self.assertEqual(d.clicks, [([(11, 0, 'QUICK_MOVE')],
-                                     {'containerId': 3, 'title': 'Shop', 'revision': 7, 'slot': 11, 'item': {
+                                     {'containerId': 3, 'title': 'Shop', 'revision': 7, 'size': 27, 'slot': 11, 'item': {
                                          'id': 'minecraft:emerald', 'count': 1, 'name': 'Buy',
                                          'lore': ['Price: 5', 'Click to buy']}})])
         self.assertTrue(out.startswith('clicked 11: minecraft:emerald x1 "Buy" | Price: 5 | Click to buy\n11: '), out)
@@ -267,9 +267,23 @@ class ClickByItemTest(CliCase):
         late = menu(rows=[(11, stack('minecraft:emerald', 1, 'Buy'))])
         d = Driver(screens=[{'open': False}, late], clicks=[self.ok()], cost=0.005)
         code, _, err = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0.01'])
-        self.assertEqual((code, d.clicks, d.reads), (1, [], 2))  # the match arrived after the deadline
+        self.assertEqual((code, d.clicks, d.reads), (1, [], 1))  # no second look starts at the deadline
         self.assertTrue(all(x <= 0.01 for x in self.clock.sleeps), self.clock.sleeps)
         self.assertIn('timed out after 0.01 s', err)
+        d = Driver(screens=[late], clicks=[self.ok()], cost=0.05)  # a slow first look
+        code, _, err = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0.01'])
+        self.assertEqual((code, d.clicks, d.reads), (1, [], 1))
+        self.assertIn('(last: slot 11 matched after the deadline); nothing clicked', err)
+        find = conditions.Selector.find
+
+        def slow_find(sel, screen):
+            self.clock.now += 0.05
+            return find(sel, screen)
+        d = Driver(screens=[late], clicks=[self.ok()])  # a fast look, a slow match
+        with mock.patch.object(conditions.Selector, 'find', slow_find):
+            code, _, err = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0.01'])
+        self.assertEqual((code, d.clicks), (1, []))
+        self.assertIn('slot 11 matched after the deadline', err)
         d = Driver(screens=[{'open': False}, late], clicks=[self.ok()])
         code, _, _ = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0'])
         self.assertEqual((code, d.clicks, d.reads), (1, [], 1))  # one immediate look
