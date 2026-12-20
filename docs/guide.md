@@ -57,12 +57,14 @@ mc-ai-e2e do R [--as NAME] 'console minecraft:give e2e_tester stone 16' 'cmd sv 
 - `do` runs its steps in order through the player's driver, each under a `# <step>` line: player
   subcommands without the run and `--as`, `console <command>` and `log …`. It stops at the first
   failing step with that step's exit code. One `do` instead of one call per step. `--report NAME`
-  also writes `NAME.junit.xml` and `NAME.report.json` to the evidence dir for CI: each step's
-  status, exit code and seconds, later steps `skipped`; `cmd`, `say`, `console`, `run` and `mc`
-  steps are named without their text.
+  (letters, digits, `_ . -`; first a letter or digit) also writes `NAME.junit.xml` and
+  `NAME.report.json` to the evidence dir for CI: each step's status, exit code and seconds, later
+  steps `skipped`; `cmd`, `say`, `console`, `run` and `mc` steps without their arguments. A report
+  not written is named on stderr (exit 1 only if all steps passed).
 - Menus by content: `click R --name '^Buy$' [--item ID] [--lore RX] [--screen RX]` waits (5 s) for
   exactly one stack of the menu part (never your inventory) matching all of them on that stack and
-  clicks it once (mode flags as for a slot); several matches or none click nothing, exit 1.
+  clicks it once (mode flags as for a slot), only into that menu unchanged (else it looks again);
+  several matches or none click nothing, exit 1. A sent click is never repeated.
   `expect R --name RX` etc. waits for such a stack without clicking.
 - Slot aliases (`click`, `drag`, `item`, `hover`): `hotbar:1`-`hotbar:9`, `inv:0`-`inv:26` and
   `offhand` name the player's own slots, resolved against the open menu (hotbar:1 is 81 in a

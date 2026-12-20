@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 
-from mc_ai_e2e import cli, client, conditions, report  # noqa: E402
+from mc_ai_e2e import cli, client, conditions, drivers, players, report  # noqa: E402
 
 
 def scratch_dir():
@@ -37,9 +37,9 @@ def stack(id_, count=1, name=None, lore=None):
             **({'lore': lore} if lore is not None else {})}
 
 
-def menu(title='Shop', rows=(), container_id=3, size=27):
+def menu(title='Shop', rows=(), container_id=3, size=27, revision=7):
     return {'open': True, 'container': True, 'menuType': 'minecraft:generic_9x3', 'title': title,
-            'containerId': container_id, 'size': size, 'cursor': None,
+            'containerId': container_id, 'size': size, 'cursor': None, 'revision': revision,
             'slots': [{'idx': i, 'menu': i < size, 'item': it} for i, it in rows]}
 
 
@@ -49,19 +49,40 @@ SHOP = menu(rows=[(11, stack('minecraft:emerald', 1, 'Buy', ['Price: 5', 'Click 
                   (27, stack('minecraft:emerald', 64, 'Buy', ['Price: 5']))])  # own inventory part
 
 
+class Clock:
+    """time for cli: a monotonic clock that only sleep() and a driver's reads (`cost`) advance."""
+
+    def __init__(self):
+        self.now, self.sleeps = 100.0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def time(self):
+        return self.now
+
+
 class Driver:
-    """A scripted driver: screens/invs/huds are returned in turn (the last one repeats)."""
+    """A scripted driver: screens/invs/huds are returned in turn (the last one repeats); each
+    screen read costs `cost` seconds of the test clock."""
     kind, name = 'bot', 'e2e_tester'
 
-    def __init__(self, screens=(), invs=(), huds=(), clicks=()):
+    def __init__(self, screens=(), invs=(), huds=(), clicks=(), cost=0.0):
         self.screens, self.invs, self.huds, self.click_results = list(screens), list(invs), list(huds), list(clicks)
-        self.clicks = []
+        self.clicks, self.cost, self.clock, self.reads = [], cost, None, 0
 
     @staticmethod
     def _next(seq):
         return seq.pop(0) if len(seq) > 1 else seq[0]
 
-    def screen(self, all_slots=False, as_json=False):
+    def screen(self, all_slots=False, as_json=False, revision=False):
+        self.reads += 1
+        if self.clock:
+            self.clock.now += self.cost
         return self._next(self.screens)
 
     def inv(self, as_json=False):
@@ -81,10 +102,11 @@ class Driver:
 class CliCase(unittest.TestCase):
     STATE = {'run_id': 'r1', 'players': [{'name': 'e2e_tester', 'driver': 'bot'}]}
 
-    def drive(self, driver, argv, state=None, run_dir=Path('.')):
+    def drive(self, driver, argv, state=None, run_dir=Path('.'), clock=None):
+        self.clock = driver.clock = clock or Clock()
         with mock.patch.object(cli, 'resolve', return_value=(run_dir, state or self.STATE)), \
                 mock.patch.object(cli.drivers, 'for_player', return_value=driver), \
-                mock.patch.object(cli.time, 'sleep'):
+                mock.patch.object(cli, 'time', self.clock):
             return run_cli(argv)
 
 
@@ -200,7 +222,7 @@ class ClickByItemTest(CliCase):
         code, out, err = self.drive(d, ['click', 'r1', '--name', '^Buy$', '--shift'])
         self.assertEqual(code, 0, err)
         self.assertEqual(d.clicks, [([(11, 0, 'QUICK_MOVE')],
-                                     {'containerId': 3, 'slot': 11, 'item': {
+                                     {'containerId': 3, 'title': 'Shop', 'revision': 7, 'slot': 11, 'item': {
                                          'id': 'minecraft:emerald', 'count': 1, 'name': 'Buy',
                                          'lore': ['Price: 5', 'Click to buy']}})])
         self.assertTrue(out.startswith('clicked 11: minecraft:emerald x1 "Buy" | Price: 5 | Click to buy\n11: '), out)
@@ -241,6 +263,29 @@ class ClickByItemTest(CliCase):
         self.assertEqual(code, 1)
         self.assertIn('the menu changed before the click was sent; nothing clicked', err)
 
+    def test_the_deadline_bounds_every_wait_and_every_dispatch(self):
+        late = menu(rows=[(11, stack('minecraft:emerald', 1, 'Buy'))])
+        d = Driver(screens=[{'open': False}, late], clicks=[self.ok()], cost=0.005)
+        code, _, err = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0.01'])
+        self.assertEqual((code, d.clicks, d.reads), (1, [], 2))  # the match arrived after the deadline
+        self.assertTrue(all(x <= 0.01 for x in self.clock.sleeps), self.clock.sleeps)
+        self.assertIn('timed out after 0.01 s', err)
+        d = Driver(screens=[{'open': False}, late], clicks=[self.ok()])
+        code, _, _ = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0'])
+        self.assertEqual((code, d.clicks, d.reads), (1, [], 1))  # one immediate look
+        d = Driver(screens=[late], clicks=[self.ok()], cost=0.05)
+        code, _, _ = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0'])
+        self.assertEqual((code, len(d.clicks)), (0, 1))  # ... which may click
+        d = Driver(screens=[SHOP], clicks=[{'stale': 'the menu changed before the click was sent'}, self.ok()],
+                   cost=0.3)
+        code, _, _ = self.drive(d, ['click', 'r1', '--name', 'Buy', '--timeout', '0.5'])
+        self.assertEqual((code, len(d.clicks)), (1, 1))  # no second dispatch after the deadline
+        self.assertEqual(self.clock.sleeps, [0.2])
+        d = Driver(screens=[{'open': False}])
+        code, _, _ = self.drive(d, ['expect', 'r1', '--name', 'Buy', '--timeout', '0.3'])
+        self.assertEqual(code, 1)
+        self.assertEqual([round(x, 3) for x in self.clock.sleeps], [0.2, 0.1])
+
     def test_slot_clicks_are_unchanged(self):
         d = Driver(screens=[SHOP], clicks=[self.ok()])
         code, out, _ = self.drive(d, ['click', 'r1', '11', '--right'])
@@ -256,6 +301,42 @@ class ClickByItemTest(CliCase):
         d = Driver(screens=[SHOP])  # a bad mode combination fails before any wait (as before: exit 1)
         code, _, _ = self.drive(d, ['click', 'r1', '--name', 'Buy', '--shift', '--drop'])
         self.assertEqual((code, d.clicks), (1, []))
+
+    def test_bot_guarded_clicks_use_their_own_op(self):
+        state = {'run_id': 'r1', 'players': [{'name': 'e2e_tester', 'driver': 'bot'}]}
+        bot = drivers.BotDriver(state, state['players'][0])
+        calls = []
+
+        def answer(st, reqs, timeout=None):
+            calls.append(reqs[0])
+            if reqs[0]['op'] == 'click_guarded':
+                raise players.PlayerError('unknown op click_guarded')
+            return [{'before': {'open': False}, 'after': {'open': False}}]
+        with mock.patch.object(drivers.players, 'call', side_effect=answer):
+            bot.click([(11, 0, 'PICKUP')])
+            with self.assertRaises(client.ClientError) as e:
+                bot.click([(11, 0, 'PICKUP')], guard={'containerId': 3, 'slot': 11})
+        self.assertIn('start a new run', str(e.exception))
+        self.assertEqual([c['op'] for c in calls], ['click', 'click_guarded'])  # no unguarded fallback
+        self.assertNotIn('guard', calls[0])
+        with mock.patch.object(drivers.players, 'call', return_value=[{'stale': 'the menu closed before the click was sent'}]):
+            self.assertEqual(bot.click([(11, 0, 'PICKUP')], guard={'slot': 11}),
+                             {'stale': 'the menu closed before the click was sent'})
+        with mock.patch.object(drivers.players, 'call', return_value=[{'open': False}]) as call:
+            bot.screen()
+            bot.screen(revision=True)
+        self.assertNotIn('revision', call.call_args_list[0].args[1][0])
+        self.assertTrue(call.call_args_list[1].args[1][0]['revision'])
+
+    def test_client_revision_is_private(self):
+        state = {'run_id': 'r1', 'players': [{'name': 'e2e_tester', 'driver': 'client'}]}
+        cam = drivers.ClientDriver(state, state['players'][0])
+        raw = {**SHOP, 'cls': 'ContainerScreen', 'stateId': 42}
+        raw.pop('revision')
+        with mock.patch.object(drivers.client, 'run_script', return_value=(None, raw)):
+            self.assertNotIn('revision', cam.screen())
+            self.assertNotIn('stateId', cam.screen())
+            self.assertEqual(cam.screen(revision=True)['revision'], 42)
 
     def test_do_and_shot_steps_pass_the_selector_through(self):
         self.assertEqual(cli.do_argv("click --name 'Buy now' --lore Price", 'R', 'p'),
@@ -276,7 +357,10 @@ class ReportTest(CliCase):
 
         def sub(argv):
             ran.append(argv[0])
-            return codes.get(argv[0], 0)
+            got = codes.get(argv[0], 0)
+            if isinstance(got, BaseException):
+                raise got
+            return got
         with mock.patch.object(cli, 'run_subcommand', side_effect=sub):
             code, out, err = self.drive(Driver(), ['do', 'r1', *(['--report', report_name] if report_name is not None else []),
                                                    *steps], state=self.state)
@@ -318,8 +402,46 @@ class ReportTest(CliCase):
         self.do(['expect --chat "a<b>&\x01\x1b[0m\u2028"'], {})
         text = (self.evidence / 'ci.junit.xml').read_text()
         name = ET.fromstring(text).find('testsuite/testcase').get('name')
-        self.assertEqual(name, '1 expect --chat "a<b>&\\x01\\x1b[0m\u2028"')
+        self.assertEqual(name, "1 expect --chat 'a<b>&\\x01\\x1b[0m\u2028'")
         self.assertEqual(report.clean('a\x00\ud800\ufffe\x9b'), 'a\\x00\\ud800\\ufffe\\x9b')
+
+    def test_hidden_steps_stay_hidden_however_they_are_spelt(self):
+        steps = ['cmd\tlogin\tcanary1', "'cmd' login canary2", 'say\ncanary3', 'click\t--name\tBuy',
+                 'expect --inv diamond', 'console\tcanary4', 'run sign line1=canary5', "mc mc_execute '{\"c\":\"canary6\"}'"]
+        code, _, _, ran = self.do(steps, {'expect': 2})
+        self.assertEqual((code, ran), (2, ['cmd', 'cmd', 'say', 'click', 'expect']))
+        raw = (self.evidence / 'ci.junit.xml').read_text() + (self.evidence / 'ci.report.json').read_text()
+        self.assertNotIn('canary', raw)
+        doc = json.loads((self.evidence / 'ci.report.json').read_text())
+        self.assertEqual([s['step'] for s in doc['steps']],
+                         ['cmd …', 'cmd …', 'say …', 'click --name Buy', 'expect --inv diamond', 'console …',
+                          'run …', 'mc …'])
+        self.assertEqual([s['status'] for s in doc['steps']], ['passed'] * 4 + ['failed'] + ['skipped'] * 3)
+
+    def test_a_report_that_cannot_be_written_keeps_the_step_exit_code(self):
+        self.evidence.mkdir()
+        (self.evidence / 'ci.junit.xml').mkdir()  # in the way: the rename fails
+        code, out, err, _ = self.do(['screen', 'expect --inv diamond'], {'expect': 2})
+        self.assertEqual((code, out), (2, '# screen\n# expect --inv diamond\n'))
+        self.assertIn("do: report 'ci' not written", err)
+        code, _, err, _ = self.do(['screen'], {})
+        self.assertEqual(code, 1)  # the steps passed, the report did not
+        self.assertIn("do: report 'ci' not written", err)
+
+    def test_an_interrupted_do_leaves_its_report_and_goes_on(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with mock.patch.object(cli, 'run_subcommand', side_effect=[0, KeyboardInterrupt()]), \
+                    mock.patch.object(cli, 'resolve', return_value=(Path('.'), self.state)), \
+                    mock.patch.object(cli.drivers, 'for_player', return_value=Driver()), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(['do', 'r1', '--report', 'ci', 'screen', 'inv', 'hud'])
+        doc = json.loads((self.evidence / 'ci.report.json').read_text())
+        self.assertEqual([(s['status'], s.get('exit'), s.get('note'), s.get('reason')) for s in doc['steps']],
+                         [('passed', 0, None, None), ('failed', 130, 'interrupted', None),
+                          ('skipped', None, None, 'not run: step 2 was interrupted')])
+        self.assertEqual(doc['exit'], 130)
+        case = ET.fromstring((self.evidence / 'ci.junit.xml').read_text()).findall('testsuite/testcase')[1]
+        self.assertEqual(case.find('failure').get('message'), 'exit 130 (interrupted)')
 
     def test_bad_names_write_nothing(self):
         for name in ('../x', 'a/b', '.hidden', '', 'x' * 65, 'state\n'):

@@ -1,12 +1,13 @@
 """`do --report NAME`: the steps' results as JUnit XML and JSON in the run's evidence dir.
 
-A step is recorded by its subcommand and, for subcommands that take no free text, its
+A step is recorded by its parsed subcommand and, for subcommands that take no free text, its
 arguments; the text of cmd, say, console, run and mc steps (commands, chat, recipe values, tool
-arguments) can hold passwords or tokens and is never written. Step output is not recorded."""
+arguments) can hold passwords or tokens and is never written, nor is any step's output."""
 import datetime
 import json
 import os
 import re
+import shlex
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -37,21 +38,21 @@ def clean(text):
                        else f'\\u{ord(m.group()):04x}', str(text))
 
 
-def label(step):
-    """A step as the report shows it; free text of cmd, say, console, run and mc left out."""
-    head, _, rest = step.strip().partition(' ')
-    rest = rest.strip()
-    text = f'{head} {rest}' if head in SHOWN_ARGS and rest else head + (' …' if rest else '')
+def label(head, args):
+    """A parsed step (its subcommand and arguments) as the report shows it; the arguments of
+    cmd, say, console, run and mc are left out."""
+    text = f'{head} {shlex.join(args)}' if head in SHOWN_ARGS and args else head + (' …' if args else '')
     text = clean(text)
     return text if len(text) <= LABEL_CHARS else text[:LABEL_CHARS - 1] + '…'
 
 
 def document(name, run, player, results, started, seconds, code):
-    """The JSON report. results: [{step, status: passed|failed|skipped, exit?, seconds?}]."""
+    """The JSON report. results: [{step (a label()), status: passed|failed|skipped, exit?, seconds?,
+    note?, reason?}]."""
     counts = {s: sum(1 for r in results if r['status'] == s) for s in ('passed', 'failed', 'skipped')}
     return {'name': name, 'run': run, 'player': player, 'started': started, 'seconds': round(seconds, 3),
             'exit': code, 'tests': len(results), **counts,
-            'steps': [{'index': i + 1, **r, 'step': label(r['step'])} for i, r in enumerate(results)]}
+            'steps': [{'index': i + 1, **r} for i, r in enumerate(results)]}
 
 
 def junit(doc):
@@ -70,7 +71,8 @@ def junit(doc):
                                                  'name': f'{s["index"]:0{width}d} {s["step"]}',
                                                  'time': f'{s.get("seconds", 0):.3f}'})
         if s['status'] == 'failed':
-            ET.SubElement(case, 'failure', {'type': 'exit', 'message': f'exit {s["exit"]}'})
+            ET.SubElement(case, 'failure', {'type': 'exit', 'message': f'exit {s["exit"]}'
+                                                                       + (f' ({s["note"]})' if s.get('note') else '')})
         elif s['status'] == 'skipped':
             ET.SubElement(case, 'skipped', {'message': s.get('reason') or 'not run'})
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suites, encoding='unicode') + '\n'

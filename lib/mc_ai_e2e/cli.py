@@ -958,12 +958,25 @@ def cmd_click(a, run_dir, state, driver):
     return click_item(a, driver, sel, conditions.DEFAULT_TIMEOUT if a.timeout is None else a.timeout)
 
 
+POLL_SECONDS = 0.2
+
+
+def pause(deadline):
+    """Sleep one poll interval, never past the deadline."""
+    time.sleep(max(0.0, min(POLL_SECONDS, deadline - time.monotonic())))
+
+
 def click_item(a, driver, sel, timeout):
     """Wait for exactly one menu slot matching sel and click it once. More than one match fails
-    at once; a click the driver refused unsent (the menu or slot changed) selects again."""
-    deadline = time.monotonic() + timeout
+    at once. The click carries a guard (the menu's window, title and revision and the stack) so
+    the driver sends it only into the menu it was selected in; one it proved unsent selects again.
+    The first look may click even with --timeout 0; a later one only before the deadline."""
+    deadline, first = time.monotonic() + timeout, True
     while True:
-        screen = driver.screen()
+        screen = driver.screen(revision=True)
+        if not first and time.monotonic() > deadline:
+            die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
+        first = False
         hits, last = sel.find(screen)
         if len(hits) > 1:
             die(f'click: {len(hits)} menu slots match {sel.describe()} '
@@ -971,7 +984,8 @@ def click_item(a, driver, sel, timeout):
                 'nothing clicked: narrow it with --item, --name, --lore or --screen, or click a slot')
         if hits:
             row = hits[0]
-            guard = {'containerId': screen['containerId'], 'slot': row['idx'],
+            guard = {'containerId': screen['containerId'], 'title': screen.get('title'),
+                     'revision': screen.get('revision'), 'slot': row['idx'],
                      'item': conditions.fingerprint(row['item'])}
             v = driver.click([click_mode(a, row['idx'])], guard=guard)
             if not v.get('stale'):
@@ -981,9 +995,8 @@ def click_item(a, driver, sel, timeout):
                 return print(client.format_changes(v['before'], v['after']))
             last = f'{v["stale"]}; nothing clicked'
         if time.monotonic() >= deadline:
-            die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} '
-                f'(last: {last}); nothing clicked')
-        time.sleep(0.2)
+            die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
+        pause(deadline)
 
 
 @player_cmd
@@ -1172,7 +1185,7 @@ def cmd_expect(a, run_dir, state, driver):
         if time.monotonic() >= deadline:
             print(f'expect: timed out after {a.timeout:g} s waiting for {want} (last: {last})', file=sys.stderr)
             return 1
-        time.sleep(0.2)
+        pause(deadline)
 
 
 def server_ops(run_dir):
@@ -1453,40 +1466,63 @@ def cmd_do(a):
     results, started, t0 = [], report.now(), time.monotonic()
     try:
         code = run_steps(steps, results)
-    finally:  # an interrupted do still leaves its report
+    except BaseException:  # an interrupted do still leaves its report; the interruption goes on
         if a.report is not None:
-            done = len(results)
-            results += [{'step': text, 'status': 'skipped', 'reason': f'not run: step {done} failed'}
-                        for text, _ in steps[done:]]
-            code_now = results[done - 1]['exit'] if done else 0
-            doc = report.document(a.report, state['run_id'], player['name'], results, started,
-                                  time.monotonic() - t0, code_now)
-            try:
-                paths = report.save(state['evidence_dir'], a.report, doc)
-            except OSError as e:
-                die(f'do: report {a.report!r} not written: {e}')
-            print(f'do: report {paths[0]} {paths[1]}', file=sys.stderr)
+            save_do_report(a, state, player, steps, results, started, t0)
+        raise
+    if a.report is not None and not save_do_report(a, state, player, steps, results, started, t0) and not code:
+        code = 1
     return code
 
 
+def step_label(argv):
+    """A `do` step's report name, from its parsed argv (the run and --as left out)."""
+    head = argv[0]
+    return report.label(head, argv[2:] if head in DO_RUN_STEPS else argv[4:])
+
+
 def run_steps(steps, results):
-    """Run `do` steps in order until one fails; append {step, status, exit, seconds} per step run;
-    the failing step's exit code, else 0."""
+    """Run `do` steps in order until one fails; append {step (its report label), status, exit,
+    seconds[, note]} per step run; the failing step's exit code, else 0."""
     for i, (text, argv) in enumerate(steps):
         print(f'# {text}', flush=True)
-        step_t0, code = time.monotonic(), 130  # 130 stays only if the step is interrupted
+        step_t0, code, note = time.monotonic(), None, None
         try:
             code = run_subcommand(argv)
+        except KeyboardInterrupt:
+            code, note = 130, 'interrupted'
+            raise
+        except BaseException as e:
+            code, note = 1, f'error: {type(e).__name__}'
+            raise
         finally:
             sys.stdout.flush()
-            results.append({'step': text, 'status': 'failed' if code else 'passed', 'exit': code,
-                            'seconds': round(time.monotonic() - step_t0, 3)})
+            results.append({'step': step_label(argv), 'status': 'failed' if code else 'passed', 'exit': code,
+                            'seconds': round(time.monotonic() - step_t0, 3), **({'note': note} if note else {})})
         if code:
             left = len(steps) - i - 1
             print(f'do: step {i + 1} failed (exit {code})' + (f'; {left} later step(s) not run' if left else ''),
                   file=sys.stderr)
             return code
     return 0
+
+
+def save_do_report(a, state, player, steps, results, started, t0):
+    """Write the --report files (later steps skipped); False, with the reason on stderr, if not."""
+    done = len(results)
+    last = results[-1] if results else None
+    how = 'was interrupted' if last and last.get('note') == 'interrupted' else 'failed'
+    rows = results + [{'step': step_label(argv), 'status': 'skipped', 'reason': f'not run: step {done} {how}'}
+                      for _, argv in steps[done:]]
+    doc = report.document(a.report, state['run_id'], player['name'], rows, started, time.monotonic() - t0,
+                          last['exit'] if last else 0)
+    try:
+        paths = report.save(state['evidence_dir'], a.report, doc)
+    except OSError as e:
+        print(f'do: report {a.report!r} not written: {e}', file=sys.stderr)
+        return False
+    print(f'do: report {paths[0]} {paths[1]}', file=sys.stderr)
+    return True
 
 
 def camera_status():
