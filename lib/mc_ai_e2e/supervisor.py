@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from . import camera, common, lease, memcap, players, rcon, render, setup, slots, uds
+from . import camera, capture, client, common, lease, memcap, players, rcon, render, setup, slots, uds
 
 PLUGIN_ERROR = re.compile(r'Error occurred while enabling|Could not load|Failed to open plugin jar')
 # WARN/ERROR lines a plugin logged under its own [Name] tag: findings, kept in plugin_log_issues.
@@ -135,6 +135,7 @@ class Supervisor:
         self.lock = threading.RLock()  # serialises control requests against each other and teardown
         self.maintenance = False       # a restart is stopping/starting the server on purpose
         self.recordings = {}           # key ('clip' or 'session') -> {proc, path, started, log}
+        self.capture = None            # the packet capture running on the camera: {name, only, started}
         self.server_cg = None          # memcap.ServerCgroup, or None: the server runs uncapped
         self.cap_lock = threading.Lock()  # orders setting the cap against lifting it
         self.cap_generation = 0        # bumped on every server boot and stop; stale cap threads quit
@@ -640,6 +641,7 @@ class Supervisor:
         if req.get('op') == 'camera-on':  # waits for the lease without blocking other requests
             return self.ctl_camera_on(req, send)
         handlers = {'camera-off': self.ctl_camera_off,'record-start': self.ctl_record_start, 'record-stop': self.ctl_record_stop,
+                    'packets-start': self.ctl_packets_start, 'packets-stop': self.ctl_packets_stop,
                     'restart': self.ctl_restart, 'player-add': self.ctl_player_add,
                     'player-remove': self.ctl_player_remove}
         handler = handlers.get(req.get('op'))
@@ -772,6 +774,60 @@ class Supervisor:
         if 'clip' not in self.recordings:
             raise RunFailed('no recording is active')
         return self.stop_recording('clip')
+
+    # ---- packet capture on the camera (capture.py) ----------------------------------------------
+    def ctl_packets_start(self, req, send):
+        if self.state['state'] not in USABLE:
+            raise RunFailed(f'run is {self.state["state"]}, not ready')
+        if not self.camera.held:
+            raise RunFailed('this run does not have the camera: `mc-ai-e2e camera <run> on` first')
+        name = str(req.get('name', ''))
+        if not re.fullmatch(r'[\w.-]+', name):
+            raise RunFailed(f'bad capture name {name!r}')
+        if self.capture:
+            raise RunFailed(f'already capturing packets as {self.capture["name"]!r}; stop it first')
+        try:
+            only = capture.only_list(req.get('only'))
+        except ValueError as e:
+            raise RunFailed(str(e))
+        camera.clear_packet_logs()  # files of an earlier capture that was never collected
+        try:
+            client.run_script(self.state, 'packets', {'op': 'start'})
+        except client.ClientError as e:
+            raise RunFailed(f'packets: {e}')
+        self.capture = {'name': name, 'only': only, 'started': time.time()}
+        path = Path(self.state['evidence_dir']) / f'{name}.packets.log'
+        self.save(capture={'name': name, 'only': only, 'path': str(path), 'active': True})
+        self.log(f'packet capture {name} started (only {only})')
+        return {'path': str(path), 'only': only}
+
+    def ctl_packets_stop(self, req, send):
+        if not self.capture:
+            raise RunFailed('no packet capture is running')
+        return self.stop_capture()
+
+    def stop_capture(self):
+        """Turn the logger off and collect its files into the evidence dir; also at the end of the
+        lease. Without a reachable client (it died) the files written so far are collected."""
+        cap, self.capture = self.capture, None
+        if cap is None:
+            return None
+        try:
+            client.run_script(self.state, 'packets', {'op': 'stop'})
+        except client.ClientError as e:
+            self.log(f'packet capture {cap["name"]}: cannot stop the logger ({e})')
+        time.sleep(0.3)  # a packet being written on the network thread
+        try:
+            names = capture.load_names(self.config)
+        except (OSError, ValueError, KeyError) as e:  # a damaged jar or mappings file
+            self.log(f'packet capture {cap["name"]}: no Mojang names ({e})')
+            names = None
+        info = capture.collect(camera.packet_log_dir(), Path(self.state['evidence_dir']) / f'{cap["name"]}.packets.log',
+                               names, cap['only'])
+        info.update(seconds=round(time.time() - cap['started'], 1), only=cap['only'])
+        self.save(capture={**info, 'name': cap['name'], 'active': False})
+        self.log(f'packet capture {cap["name"]} stopped: {info["packets"]} packets, {info["size_bytes"]} bytes')
+        return info
 
     def ctl_restart(self, req, send):
         if self.state['state'] not in USABLE:

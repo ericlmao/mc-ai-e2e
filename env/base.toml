@@ -233,6 +233,17 @@ sha256 = "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67"
 url = "https://cdn.modrinth.com/data/XluaQP7T/versions/LiyVRiRz/debugbridge-1.21.11-2.1.0.jar"
 sha256 = "ef77e757478e54bdb0a58d5624eb34d9b868c322148da9d7bc1fa2308f553ebf"
 
+# Packet capture on the camera (`packets`): Fabric Packet Logger by HelixCraft
+# (https://github.com/HelixCraft/Fabric-Packet-Logger; MIT on Modrinth and in the jar, GPL-3.0 in
+# the repository since July 2026). Downloaded at setup, never redistributed; it needs Fabric API.
+[tools.packet_logger]
+url = "https://cdn.modrinth.com/data/UTBKI2t1/versions/VLHlbz0P/packet-logger-1.2.3%2Bmc1.21.11.jar"
+sha256 = "d43d226478d9a72bee41de10d0c1062dac88f17f76390cac658abcb530faac74"
+
+[tools.fabric_api]
+url = "https://cdn.modrinth.com/data/P7dR8mSH/versions/aBAd8A8F/fabric-api-0.141.7%2B1.21.11.jar"
+sha256 = "63bcf20cf433fd6eade427be0303827b0b84c2bc48669a40037276c5e339c6be"
+
 [tools.mcdev]
 # npm packages installed into <cache>/mcdev. The MCP SDK is the client used by lib/mcp-call.mjs.
 version = "2.2.1"

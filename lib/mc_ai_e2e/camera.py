@@ -371,6 +371,54 @@ return sync {
 }"""
 
 
+# What one lease may leave in the client, undone before the next: packet logging (`packets`) and
+# the run's own resource pack (`reload --pack`, ids file/mc-ai-e2e-*). The Packet Logger's classes
+# are not remapped, so they are reached by reflection through the game's class loader.
+RESET = """def real = { o -> try { o.getClass().getMethod('getTarget').invoke(o) } catch (NoSuchMethodException e) { o } }
+try {
+  def Cfg = Class.forName('dev.redstone.packetlogger.config.ModConfig', true, real(mc).getClass().getClassLoader())
+  Cfg.getField('logPackets').setBoolean(Cfg.getMethod('getInstance').invoke(null), false)
+} catch (ClassNotFoundException e) { }
+def reloaded = sync {
+  def repo = mc.getResourcePackRepository()
+  def ids = new ArrayList(java.list(repo.getSelectedIds()))
+  def keep = ids.findAll { !it.startsWith('file/PREFIX') }
+  if (keep.size() == ids.size()) return false
+  repo.setSelected(keep)
+  mc.reloadResourcePacks()
+  true
+}
+def deadline = System.currentTimeMillis() + 60000
+while (reloaded && System.currentTimeMillis() < deadline && sync { mc.getOverlay() != null }) Thread.sleep(100)
+return reloaded ? 'reloaded' : 'clean'"""
+PACK_PREFIX = 'mc-ai-e2e-'
+
+
+def client_dir():
+    return home() / 'client'
+
+
+def packet_log_dir():
+    """Where the Packet Logger writes, one packets_<time>_<world>.log per join."""
+    return client_dir() / 'packet-logger'
+
+
+def packs_dir():
+    return client_dir() / 'resourcepacks'
+
+
+def clear_packet_logs():
+    for f in packet_log_dir().glob('packets_*.log'):
+        f.unlink(missing_ok=True)
+
+
+def clear_extras():
+    """Delete packet logs and run packs a lease left behind (the client no longer uses them)."""
+    clear_packet_logs()
+    for f in packs_dir().glob(PACK_PREFIX + '*'):
+        shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink(missing_ok=True)
+
+
 class Camera:
     def __init__(self):
         self.dir = home()
@@ -462,16 +510,20 @@ class Camera:
         client = self.dir / 'client'
         for sub in ('mods', 'config'):
             (client / sub).mkdir(parents=True, exist_ok=True)
-        jar = setup.debugbridge_jar(self.config)
+        jars = setup.camera_mod_jars(self.config)
+        names = {jar.name for jar in jars}
         for old in (client / 'mods').glob('*.jar'):
-            if old.name != jar.name:
+            if old.name not in names:
                 old.unlink()
-        if not (client / 'mods' / jar.name).exists():
-            try:
-                os.link(jar, client / 'mods' / jar.name)
-            except OSError:
-                shutil.copy2(jar, client / 'mods' / jar.name)
+        for jar in jars:
+            if not (client / 'mods' / jar.name).exists():
+                try:
+                    os.link(jar, client / 'mods' / jar.name)
+                except OSError:
+                    shutil.copy2(jar, client / 'mods' / jar.name)
         (client / 'config' / 'debugbridge.json').write_text(render.render_debugbridge(self.state['bridge_port']))
+        (client / 'config' / 'packet-logger-config.json').write_text(render.render_packet_logger())
+        clear_extras()
         (client / 'options.txt').write_text(render.render_options(self.client_conf['options']))
         (self.dir / 'tmp').mkdir(exist_ok=True)
         return client
@@ -599,11 +651,19 @@ class Camera:
         return client.parse_execute_text(''.join(t + '\n' for t in texts))[1]
 
     def drop_connection(self):
+        """Disconnect, then undo what the last lease left: packet logging and its resource pack."""
         try:
             return self.groovy(DROP)
         except (RuntimeError, uds.ChannelError, ValueError) as e:
             self.log(f'drop connection: {e}')
             return None
+        finally:
+            try:
+                if self.groovy(RESET.replace('PREFIX', PACK_PREFIX), timeout=90) == 'reloaded':
+                    self.log('removed a run resource pack and reloaded')
+            except (RuntimeError, uds.ChannelError, ValueError) as e:
+                self.log(f'reset: {e}')
+            clear_extras()
 
     # ---- parking -----------------------------------------------------------------------------
     def park(self):

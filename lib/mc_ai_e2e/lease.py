@@ -224,8 +224,8 @@ class CameraLease:
 
     # ---- handing back ------------------------------------------------------------------------
     def give_back(self, reason, expired=True, bot=True, release=True):
-        """Stop recordings, disconnect the camera, reconnect the bot (bot=False: the run is going
-        away), switch the driver back and free the lease. Return what happened. release=False skips
+        """Stop recordings and the packet capture, disconnect the camera, reconnect the bot
+        (bot=False: the run is going away), switch the driver back and free the lease. Return what happened. release=False skips
         asking the camera to disconnect: its client is gone already, and the camera answers no
         control request until a new one has started (about 25 s), so the bot would wait for it."""
         with self.lock:
@@ -241,6 +241,11 @@ class CameraLease:
                         out[f'{key}_recording'] = self.sup.stop_recording(key)
                     except Exception as e:  # RunFailed: ffmpeg wrote nothing
                         self.sup.log(f'camera: recording {key}: {getattr(e, "reason", e)}')
+            if self.sup.capture:
+                try:
+                    out['packets'] = self.sup.stop_capture()
+                except Exception as e:  # an unwritable evidence dir
+                    self.sup.log(f'camera: packet capture: {getattr(e, "reason", e)}')
             r = camera.control({'op': 'release', 'run': self.sup.state['run_id']}, timeout=60) \
                 if release and camera.control_path().exists() else {'ok': True}
             if not r.get('ok'):

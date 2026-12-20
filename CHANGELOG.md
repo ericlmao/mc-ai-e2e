@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Packet capture.** `packets <run> start <name> [--only NAME]` / `stop` records every packet the
+  camera client sends and receives, with its data and Mojang class and field names, into
+  `<evidence>/<name>.packets.log`. The camera runs Fabric Packet Logger 1.2.3 by HelixCraft
+  (`[tools.packet_logger]`) with Fabric API 0.141.7 (`[tools.fabric_api]`), both pinned by sha256;
+  `setup` also fetches Mojang's client mappings (sha1-verified) for the names.
+- **Resource reload.** `reload <run> [--pack PATH]` reloads the camera's resource packs and
+  shaders as F3+T does, optionally with a pack of the run's own on top, and reports shader errors
+  (exit 1 when the pack fails to load). The camera removes the pack and stops packet logging when
+  a lease ends.
+- `selftest --client` checks both.
+
 ## 0.2.0
 
 - First public release, under the MIT license, as `mc-ai-e2e`: the command, the Python package
