@@ -1,0 +1,269 @@
+# mc-ai-e2e base configuration. Every tunable of the local headless test harness lives here.
+#
+# Layers, merged table by table over this file so each one only names the keys it changes:
+#   1. <project>/e2e/env/project.toml: the project under test, e.g. [project] module_prefix
+#   2. ~/.config/mc-ai-e2e/config.toml (or the file named by MC_AI_E2E_CONFIG): the host, e.g.
+#
+#   [limits]
+#   slots = 1
+#
+# Each run snapshots the merged result into its run directory (config.json) when `up` creates it,
+# so editing a file never changes a run that is already going.
+
+[project]
+# The Gradle path prefix that manifest keys and product directories leave out: with ":plugins:",
+# --module :plugins:shop:shop-server reads e2e/env/modules/shop-shop-server.toml and the
+# jar is stale when anything under plugins/shop/ is newer. Empty: the whole path is the key.
+module_prefix = ""
+
+[minecraft]
+version = "1.21.11"
+
+[paper]
+# "latest" resolves through the PaperMC fill API on the first `setup` and on `setup --refresh`
+# only; the result is kept in <cache>/paper/<mc>/resolved.json and every later `up` reuses it
+# without network access. A number pins the build.
+build = "latest"
+api = "https://fill.papermc.io/v3/projects/paper/versions/{mc}/builds/{build}"
+# Maximum heap. Measured live sets need 320M bare, 384M with one large plugin and 448M with two large
+# plugins (256M fails with an OutOfMemoryError while Paper loads its mappings). With -Xms64M
+# the heap only grows as far as it is used, so 448M costs a bare server nothing. A module manifest
+# may raise it (`heap`); the largest value of the run wins.
+heap = "448M"
+# C1 only: about 150 MB less resident and a little less idle CPU; a test server never needs C2.
+# -Xmn32m: a small fixed young generation. With the default ratio the old generation of a small
+# heap is smaller than a big plugin's live set and the server thrashes in full GCs (start-up went
+# from 36 s to 94-173 s with one large plugin). MetaspaceSize=192m avoids the full GC that each metaspace
+# high-water mark triggers during start-up.
+# -XX:-UseCodeCacheFlushing: no "CodeCache GC Threshold" full collections during warm-up. Under
+# the idle cap such a full GC has to page the whole live heap back from zswap: 5.5 s instead of
+# 0.8 s, the tick stalls of 3-23 s seen 15-20 s after ready; without them no tick passed 0.7 s.
+jvm_args = ["-Xms64M", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xmn32m", "-XX:MetaspaceSize=192m",
+            "-XX:-UseCodeCacheFlushing"]
+# Soft memory limit (cgroup memory.high) of the server JVM alone, applied once the server is ready
+# and the player has joined, and again after each restart; lifted before the server stops. Above
+# it the kernel compresses the server's cold pages into zswap (4-5x, never written to the disk
+# swap). Measured with one large plugin: 450M and 350M keep the server responsive (ticks of 4-10 ms,
+# commands 0.1-0.4 s slower after a long idle), 280M is the floor, 220M thrashes. Start-up needs
+# about twice the idle resident set, so the cap is never set from boot. "" or "0" disables it; a
+# module manifest may raise it (`memory_high`), the largest value of the run wins.
+memory_high = "400M"
+# How the cap is reached: wait memory_cap_settle_s after the join, then write steps of
+# memory_reclaim_step_mb to memory.reclaim with memory_reclaim_pause_s between them, down to the
+# cap minus memory_cap_headroom_mb (stopping when a step frees less than a quarter of its size),
+# then set the cap. One jump far below the usage stalls the server (a 6.7 s tick with a watchdog
+# dump); reclaiming only down to the cap stalled 4 of 6 bare runs for 6-10 s and one large plugin runs
+# for 20 s a few seconds later, when the next allocation burst was throttled at the cap.
+memory_cap_settle_s = 8
+memory_reclaim_step_mb = 32
+memory_reclaim_pause_s = 0.5
+memory_cap_headroom_mb = 64
+# A set cap is raised by memory_cap_guard_step_mb whenever, within memory_cap_guard_window_s, all of
+# the server's tasks stalled on memory for memory_cap_guard_stall_ms while its usage went over the
+# cap: two large plugins froze for 57 s at 400M when an AFK kick saved player data
+# minutes after the cap was set. Faulting cold pages back in after an idle never trips it.
+memory_cap_guard_stall_ms = 250
+memory_cap_guard_window_s = 1.0
+memory_cap_guard_step_mb = 64
+# Class Data Sharing: a dynamic archive per Paper build in <cache>/cds (about 140 MB, written when
+# the first server exits); later starts boot about 8 s faster.
+cds = true
+# Environment of the server JVM. Two glibc malloc arenas instead of one per thread: about 70 MB
+# less resident per JVM, no measurable CPU cost.
+env = { MALLOC_ARENA_MAX = "2" }
+# Seconds to wait for "Done (" in the server log.
+start_timeout = 180
+
+# Written over the generated server.properties of every run. server-port, rcon.port and
+# rcon.password are always set by the harness from the run's slot and cannot be overridden here.
+[server_properties]
+online-mode = "false"
+server-ip = "127.0.0.1"
+level-type = "minecraft\\:flat"
+generate-structures = "false"
+view-distance = "3"
+simulation-distance = "3"
+# No compression of the loopback connection: one Netty compression context less per player.
+network-compression-threshold = "-1"
+spawn-protection = "0"
+max-players = "8"
+enable-rcon = "true"
+# Console and RCON command feedback is not echoed to operators' chat ("[Rcon: Made e2e_tester a
+# server operator]" after `cmd --op`), so it never shows up in a chat assertion.
+broadcast-rcon-to-ops = "false"
+broadcast-console-to-ops = "false"
+sync-chunk-writes = "false"
+allow-nether = "false"
+enable-query = "false"
+motd = "mc-ai-e2e"
+
+# Scalar keys set in each run's copy of a server file, as dotted YAML paths; a path the file no
+# longer has is reported in supervisor.log. One chunk worker and I/O thread, one idle chat thread,
+# one Netty thread, a small region file cache and no spark profiler: about 25 MB and several
+# threads less per server, nothing a test run uses. The chat executor must be able to grow: a chat
+# message's processing chain hands a second task to it while the first still runs, and with a
+# maximum of 1 thread that task is rejected (RejectedExecutionException, "Chain link failed" in the
+# server log) and the message silently reaches nobody; -1 is Paper's unbounded default.
+[server_files."config/paper-global.yml"]
+"chunk-system.io-threads" = 1
+"chunk-system.worker-threads" = 1
+"misc.chat-threads.chat-executor-core-size" = 1
+"misc.chat-threads.chat-executor-max-size" = -1
+"misc.region-file-cache-size" = 16
+"spark.enabled" = false
+
+[server_files."spigot.yml"]
+"settings.netty-threads" = 1
+
+# bukkit.yml settings applied before the template's first boot (so no End is generated).
+[bukkit]
+allow-end = false
+
+# Console commands run over RCON once the server logged "Done (". 1.21.11 gamerules are
+# snake_case. The minecraft: namespace keeps a plugin that replaces a vanilla command (a plugin
+# owns time and weather) from answering instead, with an empty reply that would hide a failure.
+# A reply matching ready_command_reject marks the run failed.
+[ready]
+commands = [
+  "minecraft:gamerule spawn_monsters false",
+  "minecraft:gamerule advance_time false",
+  "minecraft:gamerule advance_weather false",
+  "minecraft:time set noon",
+  "minecraft:weather clear",
+]
+ready_command_reject = "(?i)unknown|incorrect|invalid|expected|error"
+
+# Protocol-bot players (lib/players/bot-host.mjs): every player of a run unless `up --client`
+# gives the first one a real client. One Node process holds all bots of a run.
+[players]
+default = "e2e_tester"
+# V8 old-space limit of the bot host in MB. Near the live set V8 collects without end: 48 spun at
+# 1.9-2.4 cores with ONE bot (the spike's 64 at 3 cores with four), 32 ran out of memory. 96 idles
+# at 0.05 cores with one bot and 0.10 with four, at the same resident size (140-150 MB) as 48.
+node_heap_mb = 96
+# Client settings each bot sends (the server clamps to its own view-distance anyway).
+view_distance = 2
+# Chat lines kept per bot (the real client keeps 100), so `chat --since-mark` loses none.
+chat_lines = 1000
+# Seconds to wait for one bot to join.
+spawn_timeout = 60
+
+[client]
+heap = "768M"
+jvm_args = ["-Xms256M"]
+# As for [paper]: archive per client version (about 110 MB); the client joins about 10 s sooner.
+cds = true
+env = { MALLOC_ARENA_MAX = "2" }
+resolution = "854x480"
+llvmpipe_threads = 2
+loader = "fabric"
+# Seconds to wait for the DebugBridge port and then for "<player> joined the game".
+join_timeout = 180
+# Frame limit while the client is driven (keep options.maxFps equal), and while idle: after
+# idle_after_seconds without a client request the bridge drops the limit to idle_fps (llvmpipe
+# draws every frame on the CPU; 2 fps cut the idle client from 0.72 to 0.15 cores) and restores
+# fps before the next request and for the whole of a recording. 0 disables the throttle. Below
+# 2 fps the client falls behind 20 ticks per second (it runs at most 10 ticks per frame).
+fps = 10
+idle_fps = 2
+idle_after_seconds = 15
+
+# The camera: the host's one real client (unit mc-ai-e2e-camera), leased to one run at a time for
+# pictures, video, `mc` and `run`. It is started by the first lease and owned by no run.
+[camera]
+# DebugBridge port of the camera client (the mod binds only 9876-9886).
+bridge_port = 9886
+# Limits of the camera unit (Xvfb, the client JVM, its MCP bridge and the camera's supervisor).
+memory_max = "2000M"
+memory_high = "1800M"
+# A cold start waits until the agents cgroup has this much headroom (slot admission formula);
+# waking a parked camera waits for unpark_reserve_mb.
+reserve_mb = 1300
+unpark_reserve_mb = 900
+# A lease ends after this many seconds without a client command from its holder: the player goes
+# back to its bot. 0 disables it (an `up --client` lease never expires).
+lease_idle_seconds = 120
+# `camera on` and `shot` wait this long for the lease, then exit 75 (run them again to resume).
+lease_wait_seconds = 540
+# Without a lease the camera is parked (frozen, its memory compressed into zswap) after
+# park_after_seconds and stopped after stop_after_seconds; 0 disables either.
+park_after_seconds = 60
+stop_after_seconds = 1800
+# Parking reclaims the client's memory in steps of park_reclaim_step_mb down to park_memory_high.
+park_memory_high = "64M"
+park_reclaim_step_mb = 64
+
+# options.txt written into every client game dir (key:value, values verbatim).
+# graphicsMode is ignored by 1.21.11 (the game writes graphicsPreset), so it is left out.
+[client.options]
+renderDistance = "2"
+simulationDistance = "5"
+maxFps = "10"
+enableVsync = "false"
+renderClouds = '"false"'
+particles = "2"
+entityShadows = "false"
+mipmapLevels = "0"
+biomeBlendRadius = "0"
+ao = "false"
+entityDistanceScaling = "0.5"
+pauseOnLostFocus = "false"
+soundCategory_master = "0.0"
+narrator = "0"
+tutorialStep = "none"
+onboardAccessibility = "false"
+skipMultiplayerWarning = "true"
+joinedFirstServer = "true"
+fullscreen = "false"
+guiScale = "2"
+
+# Downloads. sha256 is verified when set (empty string = not verified). An optional seed key names
+# a local file (or directory, for mcdev and client_main) that is copied instead of downloading
+# when it matches; set it in the host override file, never here.
+[tools.portablemc]
+version = "5.0.6"
+url = "https://github.com/mindstorm38/portablemc/releases/download/v5.0.6/portablemc-5.0.6-linux-x86_64-gnu.tar.gz"
+sha256 = "9b55d0d75b4e5a30d697109869a301009c5927883d34746ce212605e8a61ecad"
+
+[tools.ffmpeg]
+url = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz"
+sha256 = "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67"
+
+[tools.debugbridge]
+url = "https://cdn.modrinth.com/data/XluaQP7T/versions/LiyVRiRz/debugbridge-1.21.11-2.1.0.jar"
+sha256 = "ef77e757478e54bdb0a58d5624eb34d9b868c322148da9d7bc1fa2308f553ebf"
+
+[tools.mcdev]
+# npm packages installed into <cache>/mcdev. The MCP SDK is the client used by lib/mcp-call.mjs.
+version = "2.2.1"
+sdk_version = "1.32.2"
+
+# [tools.client_main] seed = "<dir>" (host override only): a PortableMC main dir with the client
+# already installed, copied instead of downloading about 550 MB.
+
+[limits]
+# Concurrent runs. Slot 0 is always usable; slot i >= 1 only while the agents cgroup has headroom:
+# non-file memory + the run's reserve <= memory.high - margin_mb.
+slots = 6
+# Runs that may be between "server launch" and "memory cap applied" at once, host-wide: a booting
+# server briefly needs about twice its idle memory, so those peaks must not stack. `up` waits.
+concurrent_starts = 1
+# A run: server, bot host and supervisor in one unit (the real client is the camera's, [camera]).
+run_memory_max = "1600M"
+run_memory_high = "1400M"
+run_reserve_mb = 1000
+margin_mb = 768
+idle_timeout_minutes = 20
+max_lifetime_minutes = 120
+cpu_weight = 50
+# systemd user slice of the per-run units and the camera. To count runs against a shared memory
+# budget, nest it under that budget's slice (e.g. "app-agents-e2e.slice" under app-agents.slice)
+# and set agents_cgroup to the budget's cgroup directory ({uid} is filled in); admission then
+# reads its memory.current and memory.high. Empty: admission reads MemAvailable from /proc/meminfo.
+slice = "mc-ai-e2e.slice"
+agents_cgroup = ""
+
+[ports]
+# Per slot i: server base+i and RCON base+i ([camera] bridge_port is the camera's DebugBridge).
+server_base = 25600
+rcon_base = 25700

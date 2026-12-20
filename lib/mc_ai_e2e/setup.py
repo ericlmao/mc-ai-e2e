@@ -1,0 +1,344 @@
+"""Idempotent cache installation: tools, Paper, client, and the warm server template."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import time
+import urllib.request
+
+from . import common, render
+
+USER_AGENT = 'mc-ai-e2e/0.1 (local test harness)'
+
+
+def say(message):
+    print(f'setup: {message}', flush=True)
+
+
+def fetch(url, dest, sha=None, seed=None):
+    """Put url's content at dest; copy seed instead when its sha256 matches. Verifies sha."""
+    dest = Path(dest)
+    if dest.is_file() and (not sha or common.sha256(dest) == sha):
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + '.part')
+    seed = common.expand(seed) if seed else None
+    if seed and seed.is_file() and sha and common.sha256(seed) == sha:
+        say(f'copying {dest.name} from {seed}')
+        shutil.copyfile(seed, part)
+    else:
+        say(f'downloading {url}')
+        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=120) as response, open(part, 'wb') as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+    actual = common.sha256(part)
+    if sha and actual != sha:
+        part.unlink()
+        raise SystemExit(f'setup: sha256 mismatch for {url}: expected {sha}, got {actual}')
+    os.replace(part, dest)
+    return dest
+
+
+def extract_member(archive, suffix, dest):
+    """Extract the single archive member whose name ends with suffix to dest (mode 0755)."""
+    with tarfile.open(archive) as tar:
+        member = next((m for m in tar.getmembers() if m.isfile() and m.name.endswith(suffix)), None)
+        if member is None:
+            raise SystemExit(f'setup: {suffix} not found in {archive}')
+        part = Path(str(dest) + '.part')
+        part.parent.mkdir(parents=True, exist_ok=True)
+        with tar.extractfile(member) as src, open(part, 'wb') as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+    part.chmod(0o755)
+    os.replace(part, dest)
+
+
+def install_binary(config, name, suffix):
+    tool = config['tools'][name]
+    dest = common.cache_home() / 'bin' / name
+    stamp = dest.with_name(f'.{name}.sha256')
+    if dest.is_file() and stamp.is_file() and stamp.read_text().strip() == tool['sha256']:
+        return dest
+    archive = fetch(tool['url'], common.cache_home() / 'dl' / tool['url'].rsplit('/', 1)[1],
+                    tool.get('sha256'), tool.get('seed'))
+    extract_member(archive, suffix, dest)
+    stamp.write_text(tool['sha256'] + '\n')
+    archive.unlink()
+    return dest
+
+
+def debugbridge_jar(config):
+    tool = config['tools']['debugbridge']
+    return common.cache_home() / 'mods' / tool['url'].rsplit('/', 1)[1]
+
+
+def mcdev_dir():
+    return common.cache_home() / 'mcdev'
+
+
+def _package_version(root, package):
+    data = common.read_json(Path(root) / 'node_modules' / package / 'package.json', {})
+    return data.get('version')
+
+
+def mcdev_ok(config, root=None):
+    tool = config['tools']['mcdev']
+    root = root or mcdev_dir()
+    return (_package_version(root, 'mcdev-mcp') == tool['version'] and
+            _package_version(root, '@modelcontextprotocol/sdk') == tool['sdk_version'])
+
+
+def install_mcdev(config):
+    if mcdev_ok(config):
+        return
+    tool, dest = config['tools']['mcdev'], mcdev_dir()
+    seed = common.expand(tool['seed']) if tool.get('seed') else None
+    shutil.rmtree(dest, ignore_errors=True)
+    if tool.get('seed') and mcdev_ok(config, seed):
+        say(f'copying mcdev-mcp {tool["version"]} from {seed}')
+        shutil.copytree(seed, dest, symlinks=True)
+        return
+    dest.mkdir(parents=True)
+    npm = ['npm', 'install', '--no-audit', '--no-fund', '--prefix', str(dest),
+           f'mcdev-mcp@{tool["version"]}', f'@modelcontextprotocol/sdk@{tool["sdk_version"]}']
+    if shutil.which('t3-build'):
+        npm = ['t3-build', *npm]
+    say(f'installing {" ".join(npm[-2:])}')
+    subprocess.run(npm, check=True)
+    if not mcdev_ok(config):
+        raise SystemExit('setup: mcdev-mcp install did not produce the pinned versions')
+
+
+PLAYERS_SRC = common.LIB_DIR / 'players'
+
+
+def players_key():
+    """The bot host's dependencies are keyed by the tracked lock file: a changed lock installs
+    into a new directory, an unchanged one is reused without network access."""
+    return common.sha256(PLAYERS_SRC / 'package-lock.json')[:16]
+
+
+def players_dir():
+    return common.cache_home() / 'players' / players_key()
+
+
+def players_ok():
+    return (players_dir() / '.mc-ai-e2e-installed').is_file()
+
+
+def install_players():
+    """npm ci of lib/players/package.json + package-lock.json into <cache>/players/<lock hash>/."""
+    if players_ok():
+        return
+    dest = players_dir()
+    part = dest.with_name(dest.name + '.part')
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir(parents=True)
+    for name in ('package.json', 'package-lock.json'):
+        shutil.copy2(PLAYERS_SRC / name, part / name)
+    npm = ['npm', 'ci', '--no-audit', '--no-fund', '--omit=dev', '--prefix', str(part)]
+    if shutil.which('t3-build'):
+        npm = ['t3-build', *npm]
+    say(f'installing the bot players\' dependencies (lock {players_key()})')
+    subprocess.run(npm, check=True, cwd=part)
+    (part / '.mc-ai-e2e-installed').write_text(players_key() + '\n')
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(part, dest)
+
+
+def resolve_paper_build(config):
+    """Return (build number, download url, sha256) for the configured Paper build."""
+    mc, build = config['minecraft']['version'], str(config['paper']['build'])
+    url = config['paper']['api'].format(mc=mc, build=build)
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.load(response)
+        download = data['downloads']['server:default']
+        return int(data['id']), download['url'], download['checksums']['sha256']
+    except (OSError, ValueError, KeyError) as e:
+        cached = sorted(paper_dir(config).glob('paper-*.jar'),
+                        key=lambda p: int(p.stem.split('-')[1]))
+        if build == 'latest' and cached:
+            say(f'PaperMC API unreachable ({e}); using cached {cached[-1].name}')
+            return int(cached[-1].stem.split('-')[1]), None, None
+        if build.isdigit() and (paper_dir(config) / f'paper-{build}.jar').is_file():
+            return int(build), None, None
+        raise SystemExit(f'setup: cannot resolve Paper build {build}: {e}')
+
+
+def paper_dir(config):
+    return common.cache_home() / 'paper' / config['minecraft']['version']
+
+
+def resolved_path(config):
+    return paper_dir(config) / 'resolved.json'
+
+
+def cached_paper(config):
+    """The resolved build recorded by the last setup, when it still matches the configured
+    paper.build and its jar is present; None otherwise. Needs no network."""
+    rec = common.read_json(resolved_path(config))
+    if not rec or str(rec.get('requested')) != str(config['paper']['build']):
+        return None
+    jar = paper_dir(config) / f'paper-{rec["build"]}.jar'
+    return rec if jar.is_file() else None
+
+
+def install_paper(config, refresh=False):
+    """Return (build, jar, record). Only a refresh (or a cache that does not hold the configured
+    build yet) asks the PaperMC API; a warm `up` reads paper/<mc>/resolved.json instead."""
+    rec = None if refresh else cached_paper(config)
+    if rec is None:
+        build, url, sha = resolve_paper_build(config)
+        jar = paper_dir(config) / f'paper-{build}.jar'
+        if url:
+            fetch(url, jar, sha)
+        rec = {'requested': str(config['paper']['build']), 'build': build,
+               'sha256': sha or common.sha256(jar), 'url': url, 'resolved_at': time.strftime('%FT%T%z')}
+        common.write_json(resolved_path(config), rec)
+    return rec['build'], paper_dir(config) / f'paper-{rec["build"]}.jar', rec
+
+
+def java():
+    return shutil.which('java') or '/usr/bin/java'
+
+
+def client_main():
+    return common.cache_home() / 'client-main'
+
+
+def client_version(config):
+    return f'{config["client"]["loader"]}:{config["minecraft"]["version"]}'
+
+
+def install_client(config):
+    main = client_main()
+    stamp = main / f'.mc-ai-e2e-installed-{client_version(config).replace(":", "-")}'
+    if stamp.is_file():
+        return
+    seed_path = config['tools'].get('client_main', {}).get('seed')
+    seed = common.expand(seed_path) if seed_path else None
+    if seed and not main.is_dir() and (seed / 'versions').is_dir():
+        say(f'copying the client install from {seed}')
+        shutil.copytree(seed, main.with_name('client-main.part'), symlinks=True)
+        os.replace(main.with_name('client-main.part'), main)
+    scratch = common.cache_home() / 'client-install'
+    scratch.mkdir(parents=True, exist_ok=True)
+    say(f'installing client {client_version(config)} (portablemc start --dry)')
+    subprocess.run([str(common.cache_home() / 'bin' / 'portablemc'), '--main-dir', str(main),
+                    'start', '--dry', '--jvm', java(), '--mc-dir', str(scratch),
+                    client_version(config)], check=True, stdout=subprocess.DEVNULL)
+    shutil.rmtree(scratch, ignore_errors=True)
+    stamp.write_text(time.strftime('%F %T') + '\n')
+
+
+def template_dir(config, build):
+    return common.cache_home() / 'server-template' / f'{config["minecraft"]["version"]}-{build}'
+
+
+TEMPLATE_STAMP = '.mc-ai-e2e-template-ok'
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def build_template(config, build, jar, force=False):
+    """Boot Paper once without plugins and stop it cleanly, leaving a warm server dir."""
+    dest = template_dir(config, build)
+    if (dest / TEMPLATE_STAMP).is_file() and not force:
+        return dest
+    part = dest.with_name(dest.name + '.part')
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir(parents=True)
+    os.link(jar, part / 'paper.jar')
+    (part / 'eula.txt').write_text('eula=true\n')
+    (part / 'bukkit.yml').write_text(render.render_bukkit_settings(config['bukkit']))
+    props = render.server_overrides(config, {'server': free_port(), 'rcon': free_port()},
+                                    os.urandom(12).hex())
+    props['enable-rcon'] = 'false'
+    (part / 'server.properties').write_text(render.render_properties('', props))
+    tmp = part / 'tmp'
+    tmp.mkdir()
+    say(f'building server template {dest.name} (first Paper boot, about a minute)')
+    log = open(part / 'boot.log', 'w')
+    proc = subprocess.Popen([java(), f'-Xmx{config["paper"]["heap"]}', *config['paper']['jvm_args'],
+                             f'-Djava.io.tmpdir={tmp}', '-jar', 'paper.jar', '--nogui'],
+                            cwd=part, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+    deadline = time.time() + 600
+    try:
+        while 'Done (' not in (part / 'boot.log').read_text(errors='replace'):
+            if proc.poll() is not None or time.time() > deadline:
+                raise SystemExit(f'setup: template boot failed, see {part / "boot.log"}')
+            time.sleep(1)
+        proc.stdin.write(b'stop\n')
+        proc.stdin.flush()
+        proc.wait(timeout=120)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        log.close()
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(part / 'logs', ignore_errors=True)
+    (part / TEMPLATE_STAMP).write_text(f'paper {build}\n')
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(part, dest)
+    return dest
+
+
+def setup(config, quiet_if_ready=False, refresh=False):
+    """Install everything; return {'paper_build', 'paper_jar', 'template', 'paper'}. Serialised by
+    flock. Without refresh, a complete cache is used as is: no API call and no download."""
+    home = common.cache_home()
+    home.mkdir(parents=True, exist_ok=True)
+    with open(home / '.setup.lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say('another setup is running; waiting for it')
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        install_binary(config, 'portablemc', '/portablemc')
+        install_binary(config, 'ffmpeg', '/ffmpeg')
+        tool = config['tools']['debugbridge']
+        fetch(tool['url'], debugbridge_jar(config), tool.get('sha256'), tool.get('seed'))
+        install_mcdev(config)
+        install_players()
+        if refresh:
+            from . import slots
+            held = slots.describe_holders(max(1, int(config['limits']['slots'])))
+            if held:  # runs symlink libraries/ and versions/ from the template being replaced
+                raise SystemExit(f'setup --refresh: stop the running runs first ({held})')
+        build, jar, rec = install_paper(config, refresh)
+        install_client(config)
+        template = build_template(config, build, jar, force=refresh)
+    if not quiet_if_ready:
+        say(f'ready: paper {build} (resolved {rec["resolved_at"]} from {rec["requested"]!r}), '
+            f'template {template}')
+    return {'paper_build': build, 'paper_jar': str(jar), 'template': str(template), 'paper': rec}
+
+
+def ready_state(config):
+    """Cheap check used by doctor/up: (ok, missing items)."""
+    home, missing = common.cache_home(), []
+    for name in ('portablemc', 'ffmpeg'):
+        if not (home / 'bin' / name).is_file():
+            missing.append(f'bin/{name}')
+    if not debugbridge_jar(config).is_file():
+        missing.append('mods/debugbridge')
+    if not mcdev_ok(config):
+        missing.append('mcdev')
+    if not players_ok():
+        missing.append('players')
+    if not list(client_main().glob('.mc-ai-e2e-installed-*')):
+        missing.append('client-main')
+    if not list((home / 'server-template').glob(f'{config["minecraft"]["version"]}-*/{TEMPLATE_STAMP}')):
+        missing.append('server-template')
+    return not missing, missing
+
