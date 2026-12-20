@@ -72,8 +72,8 @@ mc-ai-e2e do R [--as NAME] 'console minecraft:give e2e_tester stone 16' 'cmd sv 
 - A kicked or disconnected bot shows why in `player R list`; its commands fail naming the reason;
   `rejoin R --as NAME` brings it back.
 
-Only the camera does `shot` (which borrows it by itself), `record`, `mc`, `hover`, `item
---defaults`, and the client-only recipes; for a bot they exit 1 naming `mc-ai-e2e camera R on`.
+Only the camera does `shot` (which borrows it by itself), `record`, `packets`, `reload`, `mc`,
+`hover`, `item --defaults`, and the client-only recipes; for a bot they exit 1 naming `mc-ai-e2e camera R on`.
 
 ## Pictures and video
 
@@ -102,6 +102,24 @@ mc-ai-e2e camera R off                # the bot takes the player back
 - `up --client [--record]` holds the camera for the first player from start to `down` (and records
   `session.mp4`): it blocks every other run's pictures, so prefer `shot`.
 
+## Packets and shaders
+
+```bash
+mc-ai-e2e camera R on
+mc-ai-e2e packets R start buy [--only ContainerClick,ContainerSetContent]   # filter: part of a Mojang class name
+mc-ai-e2e click R 12; mc-ai-e2e packets R stop   # <evidence>/buy.packets.log, counts and top packets
+mc-ai-e2e reload R [--pack build/pack.zip]       # F3+T; --pack: your pack (dir or zip) on top
+```
+
+- A capture has every packet the camera client sends (C2S) and receives (S2C), one line each:
+  `[time] [S2C] ClientboundSystemChatPacket {content:"...",overlay:false}`, Mojang names. It ends
+  with `stop` or the lease; grep the file for evidence of what the server sent.
+- `reload` reloads core shaders, post effects and textures in the running client (about 10 s) and
+  prints the client's WARN and ERROR lines meanwhile (a shader compiler error). A pack that fails
+  to load makes the client drop every pack: exit 1. Run it again after each change to the pack;
+  the camera removes the pack when the lease ends, so hold the lease (`camera on`) around `shot`s
+  of it. A server resource pack is reapplied by the server sending it again, not by `reload`.
+
 ## Commands
 
 | Command | What it does |
@@ -126,10 +144,12 @@ mc-ai-e2e camera R off                # the bot takes the player back
 | `shot R <name> [--do STEP]... [--hover SLOT] [--downscale N] [--quality Q]` | Screenshot through the camera to `<evidence>/<name>.jpg` |
 | `camera R on [--as NAME] \| off`, `camera status \| stop` | Borrow or return the camera; its state |
 | `record R start <name> [--fps N] [--max-seconds S]` / `record R stop` | Camera video to `<evidence>/<name>.mp4` (10 fps, 300 s cap) |
+| `packets R start <name> [--only NAME]` / `packets R stop` | Camera packet capture to `<evidence>/<name>.packets.log` (see "Packets and shaders") |
+| `reload R [--pack PATH] [--json]` | Camera: reload resource packs and shaders, optionally with your pack on top; exit 1 when it fails to load |
 | `hover R <slot>` | Camera: pointer over a menu slot so its tooltip shows |
 | `mc R <tool> ['<json>'] ...` / `mc R --list` | Camera: call an mcdev client tool (`mc_block_details`, `mc_nearby_entities`, `mc_execute`, ...); `--list` names them |
 | `setup` / `doctor` | Install tools, Paper, client, template (`up` does it on first use) / check the host; exit 1 on a problem |
-| `selftest [--client\|--parity]` | Two bots (chat, a shared chest, restart, one picture); `--client`: `up --client`; `--parity`: bot and camera print the same |
+| `selftest [--client\|--parity]` | Two bots (chat, a shared chest, restart, one picture); `--client`: `up --client` (also packets, reload); `--parity`: bot and camera print the same |
 | `guide [--list] [--section NAME]` | This guide |
 
 ## Recipes
@@ -179,8 +199,8 @@ The evidence dir is `--evidence <dir>`, else `<project>/build/e2e/runs/<run>/` (
 project: `~/.cache/mc-ai-e2e/evidence/<run>/`). It holds `build-identity.txt` (written at `up`: git
 commit, branch and dirty flag, Paper build, manifests, every jar with its sha256, source and
 `build-commit`; compare the sha256 with `sha256sum build/libs/<jar>` to prove which build ran),
-`<name>.jpg` per `shot`, `<name>.mp4` per `record`, `session.mp4` for `up --record`, `<name>.junit.xml` and
-`<name>.report.json` per `do --report`, and after
+`<name>.jpg` per `shot`, `<name>.mp4` per `record`, `<name>.packets.log` per `packets`,
+`session.mp4` for `up --record`, `<name>.junit.xml` and `<name>.report.json` per `do --report`, and after
 `down` `server.log`, `players.log`, `supervisor.log` and the final `state.json`. A screenshot is
 evidence only once you have opened and looked at it.
 

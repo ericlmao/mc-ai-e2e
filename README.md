@@ -55,9 +55,10 @@ slots are held and whether a second slot would be admitted now.
 - A cache directory on disk, not under `/tmp` or `/dev/shm`
 
 The first `mc-ai-e2e setup` (or the first `up`) downloads the pinned tools into `~/.cache/mc-ai-e2e/`
-(or `$MC_AI_E2E_HOME`): PortableMC, ffmpeg, the DebugBridge mod, the mcdev npm packages, the
-Minecraft client, and the Paper build, then builds the server template. Every download with a
-`sha256` in `env/base.toml` is verified. Later runs need no network except for a module's own
+(or `$MC_AI_E2E_HOME`): PortableMC, ffmpeg, the camera's mods (DebugBridge, Fabric API, and
+Fabric Packet Logger), the mcdev npm packages, the Minecraft client with Mojang's client mappings
+(sha1 from the version manifest), and the Paper build, then builds the server template. Every
+download with a `sha256` in `env/base.toml` is verified. Later runs need no network except for a module's own
 third-party downloads, which are cached by hash after the first use.
 
 ## Adopting it in a project
@@ -180,10 +181,12 @@ interaction, movement, signs, books, dialogs, resource packs, and waits are in
 | `hover <run> <slot>` | Camera: hover a slot of the open menu so its tooltip shows |
 | `mc <run> <tool> '<json>'` | Camera: call any mcdev client tool directly (`--list` names them) |
 | `record <run> start <name>` / `stop` | Camera: record its display into the evidence directory |
+| `packets <run> start <name> [--only NAME]…` / `stop` | Camera: capture every packet the client sends and receives, with its data, into `<name>.packets.log` ([Packets and resource reload](#packets-and-resource-reload)) |
+| `reload <run> [--pack PATH] [--json]` | Camera: reload resource packs and shaders as F3+T does, optionally with a pack of the run's own on top; prints shader and pack errors, exit 1 when the pack fails to load |
 | `restart <run>` | Restart the server with re-copied jars, keeping world and plugin data; every player rejoins |
 | `down <run>` / `down --all` | Stop a run and wait for teardown; prints the peak memory of the run unit and of the server |
 | `gc` | Remove run directories whose unit is gone |
-| `selftest [--client\|--parity]` | A bare run with two bots: commands and each other's chat, a chest both see change, restart, one `shot --do` through the camera. `--client` (`up --client`): console, client chat, screenshot, recording, restart. `--parity`: the same chest, inventory, and items through a bot and the real client must print identical `--json` |
+| `selftest [--client\|--parity]` | A bare run with two bots: commands and each other's chat, a chest both see change, restart, one `shot --do` through the camera. `--client` (`up --client`): console, client chat, screenshot, recording, packet capture, resource reload with a pack, restart. `--parity`: the same chest, inventory, and items through a bot and the real client must print identical `--json` |
 | `guide [--list] [--section NAME]` | Print the agent guide (`docs/guide.md`) or one section of it |
 
 Global options: `--project <dir>` and `--version`.
@@ -256,6 +259,8 @@ The evidence directory is `--evidence`, or `<project>/build/e2e/runs/<run>/` by 
   camera's own directories).
 - `<name>.mp4` for each `mc-ai-e2e record` (10 fps, at most 300 s by default), and `session.mp4` for
   a whole run started with `up --record` (5 fps).
+- `<name>.packets.log` for each `mc-ai-e2e packets` capture: one line per packet,
+  `[time] [S2C|C2S] <Mojang class name> {fields}`.
 - Added at teardown: `server.log`, `players.log`, `supervisor.log`, and the
   final `state.json` with timings, stop reason, and peak memory.
 
@@ -324,7 +329,8 @@ in use and about 0.4 GB parked (see below).
 ## The camera
 
 The host has one real client, the camera: the systemd user unit `mc-ai-e2e-camera`, which no run
-owns. It holds Xvfb, the client (Fabric + DebugBridge on port `camera.bridge_port`, game dir
+owns. It holds Xvfb, the client (Fabric with DebugBridge on port `camera.bridge_port`, Fabric API
+and Fabric Packet Logger; game dir
 `<cache>/camera/client/`) and its persistent MCP bridge, all in the unit's `client` cgroup leaf,
 and a small supervisor (`mc-ai-e2e _camera`, log `<cache>/camera/camera.log`, state
 `<cache>/camera/state.json`, control socket `camera.sock`).
@@ -386,6 +392,30 @@ drops to `client.idle_fps` (2), and the next command, and any recording, restore
 `MALLOC_ARENA_MAX=2` and a dynamic Class Data Sharing archive kept in `<cache>/cds/` (written when
 the first run with a new Paper build or client version stops), and the server runs C1 only
 (`-XX:TieredStopAtLevel=1`).
+
+### Packets and resource reload
+
+- **Packet capture.** The camera runs [Fabric Packet Logger](https://modrinth.com/mod/fabric-packet-logger)
+  by HelixCraft (pinned in `[tools.packet_logger]`, with Fabric API in `[tools.fabric_api]`; the
+  jar and Modrinth state MIT, its repository GPL-3.0 since July 2026: it is downloaded at setup,
+  never redistributed or copied). Its logging is off (`config/packet-logger-config.json`).
+  `packets <run> start <name>` turns it on in the running client through DebugBridge
+  (`lib/groovy/packets.groovy`) for every packet in both directions; `packets <run> stop`, and
+  the end of the lease, turn it off and collect its files (one per join, so a rejoin or a
+  `restart` continues the same capture) into `<evidence>/<name>.packets.log`. The harness drops
+  the logger's own (Yarn) packet names, so every class and field arrives as its intermediary name
+  and is written as its Mojang name, from the installed intermediary jar and Mojang's client
+  mappings (`<cache>/mappings/`; without them the names stay `class_N`). `--only NAME`
+  (repeatable or comma-separated) keeps the packets whose Mojang name contains NAME. `stop`
+  prints the counts per direction and the most frequent packets.
+- **Resource reload.** `reload <run>` reloads the client's resource packs as F3+T does: core
+  shaders, post effects, textures, models. `--pack PATH` (a directory or zip with `pack.mcmeta`)
+  copies the pack to `<cache>/camera/client/resourcepacks/mc-ai-e2e-<run>` and selects it on top
+  first; run it again after each change. It prints the time, the selected packs, the client's
+  pack format, and the WARN and ERROR lines the client logged meanwhile (a shader's compiler
+  error, for one). A pack that fails to load makes the client drop every pack, as vanilla does:
+  `reload` then exits 1. The camera removes the run's pack (and reloads) when the lease ends, and
+  turns packet logging off, so the next lease starts clean.
 
 ## Memory
 
@@ -472,7 +502,8 @@ server template.
   process that owns the server, the bot host, the recorder, and its side of the camera lease in
   `lease.py`), `camera.py` (the camera unit: Xvfb, the client, its bridge, parking, and the lease
   record), `slots.py` (queue, admission, start locks), `players.py` and `drivers.py` (players and their bot or client driver),
-  `normalize.py` (the canonical form both drivers return),
+  `normalize.py` (the canonical form both drivers return), `capture.py` (packet capture and
+  resource reload on the camera),
   `manifest.py`, `setup.py`, `memcap.py` (the server's cgroup and idle memory cap), `common.py`
   (paths, project root, configuration), and the client
   bridge (`client.py`, `uds.py`, `lib/mcp-bridge.mjs`, `lib/mcp-call.mjs`). Client scripts are in

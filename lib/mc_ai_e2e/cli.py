@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from . import client, common, conditions, drivers, players, recipes, report, uds
+from . import camera, capture, client, common, conditions, drivers, players, recipes, report, uds
 
 TERMINAL = ('failed', 'stopped')
 MCP_CALL = common.LIB_DIR / 'mcp-call.mjs'
@@ -1611,6 +1611,55 @@ def cmd_record(a):
     return 0 if r.get('ok') else 1
 
 
+def cmd_packets(a):
+    run_dir, state = resolve(a.run)
+    client_player_or_die(state, a, 'packets')
+    if a.action == 'start':
+        if not a.name or not re.fullmatch(r'[\w.-]+', a.name):
+            die('packets start needs a name ([A-Za-z0-9_.-])', 2)
+        try:
+            only = capture.only_list(a.only)
+        except ValueError as e:
+            die(f'packets: {e}', 2)
+        r = control(run_dir, state, {'op': 'packets-start', 'name': a.name, 'only': only})
+        if r.get('ok'):
+            print(f'capturing packets to {r["path"]}' + (f' (only {", ".join(r["only"])})' if r['only'] else ''))
+    else:
+        r = control(run_dir, state, {'op': 'packets-stop'})
+        if r.get('ok'):
+            print(capture.format_summary(r))
+    return 0 if r.get('ok') else 1
+
+
+@player_cmd
+def cmd_reload(a, run_dir, state, driver):
+    drivers.needs_client(state, driver.player, 'reload')
+    pack = None
+    if a.pack:
+        try:
+            pack = capture.install_pack(state['run_id'], Path(a.pack).expanduser(), camera.packs_dir())
+        except (ValueError, OSError) as e:
+            die(f'reload: {e}', 2)
+    log = camera.client_dir() / 'logs' / 'latest.log'
+    offset = capture.log_size(log)
+    _, v = driver.run_recipe('reload', {'pack': pack, 'timeoutMs': int(a.timeout * 1000)},
+                             timeout_ms=int(a.timeout * 1000) + 5000)
+    problems = capture.problems_since(log, offset)
+    if a.json:
+        print_json({**v, 'problems': problems})
+    else:
+        print(f'reloaded in {v["ms"]} ms; packs: {capture.pack_summary(v["selected"])}; '
+              f'client pack format {v.get("packFormat")}')
+        for line in problems:
+            print(f'  | {line}')
+    if pack and not v.get('packActive'):
+        sys.stdout.flush()
+        print(f'reload: {pack} did not load (the client dropped its packs; see the lines above or '
+              f'`log {state["run_id"]} --client --grep ERROR`)', file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_restart(a):
     run_dir, state = resolve(a.run)
     started = time.time()
@@ -1887,11 +1936,39 @@ def selftest_client(a, run_dir, state, results):
         r = control(run_dir, state, {'op': 'record-stop'})
     results['record 2 s'] = bool(r.get('ok')) and r.get('size_bytes', 0) > 1000 and (r.get('duration_s') or 0) >= 1.5
     print(f'selftest: record -> {r.get("path")} {r.get("duration_s")} s {r.get("size_bytes")} bytes')
+    r = control(run_dir, state, {'op': 'packets-start', 'name': 'selftest', 'only': []})
+    if r.get('ok'):
+        call_mcp(state, [('mc_run_command', {'command': f'say {token}-packets'})], run_dir / 'tmp' / 'mcp-out')
+        time.sleep(2)
+        r = control(run_dir, state, {'op': 'packets-stop'})
+    results['packet capture (C2S and S2C)'] = bool(r.get('ok')) and r.get('s2c', 0) > 0 and r.get('c2s', 0) > 0
+    print(f'selftest: packets -> {capture.format_summary(r) if r.get("ok") else r.get("error")}')
+    results['resource reload with a pack'] = selftest_reload(run_dir, state)
     r = control(run_dir, state, {'op': 'restart'})
     results['restart with rejoin'] = bool(r.get('ok'))
     print(f'selftest: restart -> {json.dumps(r.get("timings"))} {r.get("jars")}')
     code, out, _, _ = call_mcp(state, [('mc_snapshot', {})], run_dir / 'tmp' / 'mcp-out')
     results['client in world after restart'] = code == 0 and f'"name": "{state["player"]}"' in out
+
+
+def selftest_reload(run_dir, state):
+    """reload --pack with a pack of the client's own format: it loads and stays selected."""
+    real = drivers.for_player(state, players.find(state, state['player']))
+    try:
+        _, v = real.run_recipe('reload', {'timeoutMs': 120000}, timeout_ms=125000)
+        print(f'selftest: reload -> {v["ms"]} ms, pack format {v["packFormat"]}')
+        fmt = v['packFormat']
+        pack = Path(run_dir) / 'tmp' / 'selftest-pack'
+        pack.mkdir(parents=True, exist_ok=True)
+        (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+            'description': 'mc-ai-e2e selftest', 'pack_format': fmt, 'min_format': fmt, 'max_format': fmt}}))
+        pack_id = capture.install_pack(state['run_id'], pack, camera.packs_dir())
+        _, v = real.run_recipe('reload', {'pack': pack_id, 'timeoutMs': 120000}, timeout_ms=125000)
+    except (drivers.ClientError, ValueError, OSError) as e:
+        print(f'selftest: reload -> {e}')
+        return False
+    print(f'selftest: reload --pack -> {v["ms"]} ms, packs {capture.pack_summary(v["selected"])}')
+    return bool(v.get('packActive'))
 
 
 def json_diff(a, b, path=''):
@@ -2314,6 +2391,29 @@ def parser():
     rc.add_argument('--fps', type=int, default=10)
     rc.add_argument('--max-seconds', type=int, default=300)
     rc.set_defaults(fn=cmd_record)
+    pk = sub.add_parser('packets', help="capture the camera client's packets: start <name> [--only NAME]... | stop "
+                                        '(needs camera on)',
+                        description='start: Fabric Packet Logger writes every packet the camera client sends (C2S) '
+                                    'and receives (S2C), with its data, until stop or the end of the lease; stop '
+                                    'writes <evidence>/<name>.packets.log and prints the counts.')
+    pk.add_argument('run')
+    pk.add_argument('--as', dest='as_', metavar='NAME', help='the player (default: the first)')
+    pk.add_argument('action', choices=('start', 'stop'))
+    pk.add_argument('name', nargs='?')
+    pk.add_argument('--only', action='append', metavar='NAME',
+                    help='keep only packets whose Mojang class name contains NAME (repeatable or comma-separated)')
+    pk.set_defaults(fn=cmd_packets)
+    rl = sub.add_parser('reload', help='camera: reload resource packs and shaders as F3+T does [--pack PATH] (needs camera on)',
+                        description="Reload the camera client's resource packs (core shaders, post effects, "
+                                    'textures). --pack copies a pack (directory or zip) into the client and selects '
+                                    'it on top first; run it again after each change. The pack is removed when the '
+                                    'lease ends. Exit 1 when the pack fails to load (the client then drops its packs).')
+    rl.add_argument('run')
+    rl.add_argument('--as', dest='as_', metavar='NAME', help='the player (default: the first)')
+    rl.add_argument('--pack', metavar='PATH', help='a resource pack directory or zip to load on top')
+    rl.add_argument('--timeout', type=float, default=120, help='seconds to wait for the reload (120)')
+    rl.add_argument('--json', action='store_true')
+    rl.set_defaults(fn=cmd_reload)
     rs = sub.add_parser('restart', help='restart the server with re-copied jars; the client rejoins')
     rs.add_argument('run')
     rs.set_defaults(fn=cmd_restart)

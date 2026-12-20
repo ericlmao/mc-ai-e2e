@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+import urllib.parse
 import urllib.request
 
 from . import common, render
@@ -70,9 +71,22 @@ def install_binary(config, name, suffix):
     return dest
 
 
+# The camera's mods, each a [tools.<name>] download: DebugBridge drives the client, Packet Logger
+# captures its packets (`packets`) and needs Fabric API.
+CAMERA_MODS = ('debugbridge', 'fabric_api', 'packet_logger')
+
+
+def mod_jar(config, name):
+    tool = config['tools'][name]
+    return common.cache_home() / 'mods' / urllib.parse.unquote(tool['url'].rsplit('/', 1)[1])
+
+
 def debugbridge_jar(config):
-    tool = config['tools']['debugbridge']
-    return common.cache_home() / 'mods' / tool['url'].rsplit('/', 1)[1]
+    return mod_jar(config, 'debugbridge')
+
+
+def camera_mod_jars(config):
+    return [mod_jar(config, name) for name in CAMERA_MODS]
 
 
 def mcdev_dir():
@@ -236,6 +250,36 @@ def install_client(config):
     stamp.write_text(time.strftime('%F %T') + '\n')
 
 
+def client_mappings(config):
+    """Mojang's client mappings for the camera's version: `packets` turns the intermediary names
+    the camera's packets carry (class_9836) into Mojang names (ServerboundClientTickEndPacket)."""
+    return common.cache_home() / 'mappings' / f'{config["minecraft"]["version"]}-client.txt'
+
+
+def intermediary_jar(config):
+    version = config['minecraft']['version']
+    return client_main() / 'libraries' / 'net' / 'fabricmc' / 'intermediary' / version / f'intermediary-{version}.jar'
+
+
+def install_mappings(config):
+    """Download the client mappings the installed version JSON names, verified by its sha1."""
+    dest = client_mappings(config)
+    if dest.is_file():
+        return
+    version = config['minecraft']['version']
+    info = common.read_json(client_main() / 'versions' / version / f'{version}.json', {})
+    download = info.get('downloads', {}).get('client_mappings')
+    if not download:
+        say(f'no client mappings for {version}: packet captures keep intermediary names')
+        return
+    part = fetch(download['url'], dest.with_name(dest.name + '.download'))
+    actual = common.sha1(part)
+    if actual != download['sha1']:
+        part.unlink()
+        raise SystemExit(f'setup: sha1 mismatch for {download["url"]}: expected {download["sha1"]}, got {actual}')
+    os.replace(part, dest)
+
+
 def template_dir(config, build):
     return common.cache_home() / 'server-template' / f'{config["minecraft"]["version"]}-{build}'
 
@@ -306,8 +350,9 @@ def setup(config, quiet_if_ready=False, refresh=False):
             fcntl.flock(lock, fcntl.LOCK_EX)
         install_binary(config, 'portablemc', '/portablemc')
         install_binary(config, 'ffmpeg', '/ffmpeg')
-        tool = config['tools']['debugbridge']
-        fetch(tool['url'], debugbridge_jar(config), tool.get('sha256'), tool.get('seed'))
+        for name in CAMERA_MODS:
+            tool = config['tools'][name]
+            fetch(tool['url'], mod_jar(config, name), tool.get('sha256'), tool.get('seed'))
         install_mcdev(config)
         install_players()
         if refresh:
@@ -317,6 +362,7 @@ def setup(config, quiet_if_ready=False, refresh=False):
                 raise SystemExit(f'setup --refresh: stop the running runs first ({held})')
         build, jar, rec = install_paper(config, refresh)
         install_client(config)
+        install_mappings(config)
         template = build_template(config, build, jar, force=refresh)
     if not quiet_if_ready:
         say(f'ready: paper {build} (resolved {rec["resolved_at"]} from {rec["requested"]!r}), '
@@ -330,14 +376,15 @@ def ready_state(config):
     for name in ('portablemc', 'ffmpeg'):
         if not (home / 'bin' / name).is_file():
             missing.append(f'bin/{name}')
-    if not debugbridge_jar(config).is_file():
-        missing.append('mods/debugbridge')
+    missing += [f'mods/{name}' for name in CAMERA_MODS if not mod_jar(config, name).is_file()]
     if not mcdev_ok(config):
         missing.append('mcdev')
     if not players_ok():
         missing.append('players')
     if not list(client_main().glob('.mc-ai-e2e-installed-*')):
         missing.append('client-main')
+    if not client_mappings(config).is_file():
+        missing.append('mappings')
     if not list((home / 'server-template').glob(f'{config["minecraft"]["version"]}-*/{TEMPLATE_STAMP}')):
         missing.append('server-template')
     return not missing, missing

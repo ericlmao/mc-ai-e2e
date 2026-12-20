@@ -74,3 +74,10 @@ def render_debugbridge(port):
     return json.dumps({'port': port, 'developer_mode_accepted': True,
                        'session_control_enabled': True, 'run_command_enabled': True,
                        'web_ui_enabled': False}) + '\n'
+
+
+def render_packet_logger():
+    """Fabric Packet Logger's config: logging off and to files; `packets start` turns it on in the
+    running client and chooses the packets."""
+    return json.dumps({'logPackets': False, 'logMode': 'FILE', 'deepLogging': True,
+                       'selectedS2CPackets': [], 'selectedC2SPackets': [], 'loggingKeybind': -1}, indent=2) + '\n'
