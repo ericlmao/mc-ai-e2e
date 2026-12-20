@@ -11,7 +11,8 @@ Rules for agents working on the mc-ai-e2e harness itself. To drive a test run, r
   and its lease, `lease.py` the run side of that lease, `manifest.py`, `setup.py`,
   `common.py` paths, project root and configuration, `client.py` and `uds.py` the client bridge,
   `players.py`, `drivers.py` and `normalize.py` the players, their bot or client driver, and the
-  one output form both drivers return).
+  one output form both drivers return), `conditions.py` (the inventory, menu-item and position
+  conditions of `expect` and the menu-item selector `click` shares), `report.py` (`do --report`).
 - `lib/players/`: the bot host (`bot-host.mjs`, pure parts in `convert.mjs`, tests in `test/`) with
   its pinned `package.json` and `package-lock.json`; `setup` installs them into the cache.
 - `lib/groovy/`: client scripts for `mc-ai-e2e run`; `lib/*.mjs`: the mcdev MCP bridge and client.

@@ -43,7 +43,9 @@ class Driver:
     def screen(self, all_slots=False, as_json=False):
         raise NotImplementedError
 
-    def click(self, clicks):
+    def click(self, clicks, guard=None):
+        """guard {containerId, slot, item}: send the clicks only while that menu is open and that
+        slot holds that stack (conditions.fingerprint); else {'stale': reason}, nothing sent."""
         raise NotImplementedError
 
     def close(self):
@@ -111,10 +113,11 @@ class ClientDriver(Driver):
         _, v = client.run_script(self.state, 'screen', {'all': all_slots, 'json': as_json})
         return normalize.screen(client.inflate(v))
 
-    def click(self, clicks):
-        _, v = client.run_script(self.state, 'click', {'clicks': [list(c) for c in clicks], 'maxMs': 1000},
+    def click(self, clicks, guard=None):
+        _, v = client.run_script(self.state, 'click', {'clicks': [list(c) for c in clicks], 'maxMs': 1000,
+                                                       **({'guard': guard} if guard else {})},
                                  timeout_ms=15000)
-        return normalize.click(v)
+        return {'stale': v['stale']} if v.get('stale') else normalize.click(v)
 
     def close(self):
         _, v = client.run_script(self.state, 'close', {})
@@ -178,8 +181,9 @@ class BotDriver(Driver):
     def screen(self, all_slots=False, as_json=False):
         return normalize.screen(self.call('screen', all=all_slots, json=as_json))
 
-    def click(self, clicks):
-        return normalize.click(self.call('click', clicks=[list(c) for c in clicks], maxMs=1000))
+    def click(self, clicks, guard=None):
+        v = self.call('click', clicks=[list(c) for c in clicks], maxMs=1000, **({'guard': guard} if guard else {}))
+        return {'stale': v['stale']} if v.get('stale') else normalize.click(v)
 
     def close(self):
         v = self.call('close')
