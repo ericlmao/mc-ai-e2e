@@ -40,10 +40,15 @@ class Driver:
         """{'messages': newest first, each {addedTime, plain[, json]}}"""
         raise NotImplementedError
 
-    def screen(self, all_slots=False, as_json=False):
+    def screen(self, all_slots=False, as_json=False, revision=False):
+        """revision=True (a click by item only): an open container also carries `revision`, which
+        changes with every change of the menu; the click hands it back in its guard."""
         raise NotImplementedError
 
-    def click(self, clicks):
+    def click(self, clicks, guard=None):
+        """guard {containerId, title, revision, slot, item} (a click by item): send the clicks only
+        while that menu is open unchanged and that slot holds that stack (conditions.fingerprint);
+        else {'stale': reason}, nothing sent."""
         raise NotImplementedError
 
     def close(self):
@@ -107,14 +112,18 @@ class ClientDriver(Driver):
         messages = json.loads(client.result_text(results[0])).get('messages', [])
         return {'messages': normalize.chat_messages(client.inflate(messages))}
 
-    def screen(self, all_slots=False, as_json=False):
+    def screen(self, all_slots=False, as_json=False, revision=False):
         _, v = client.run_script(self.state, 'screen', {'all': all_slots, 'json': as_json})
-        return normalize.screen(client.inflate(v))
+        out = normalize.screen(client.inflate(v))
+        if revision and out.get('container'):
+            out['revision'] = v.get('stateId')
+        return out
 
-    def click(self, clicks):
-        _, v = client.run_script(self.state, 'click', {'clicks': [list(c) for c in clicks], 'maxMs': 1000},
+    def click(self, clicks, guard=None):
+        _, v = client.run_script(self.state, 'click', {'clicks': [list(c) for c in clicks], 'maxMs': 1000,
+                                                       **({'guard': guard} if guard else {})},
                                  timeout_ms=15000)
-        return normalize.click(v)
+        return {'stale': v['stale']} if v.get('stale') else normalize.click(v)
 
     def close(self):
         _, v = client.run_script(self.state, 'close', {})
@@ -175,11 +184,20 @@ class BotDriver(Driver):
         v = self.call('chat', limit=limit, json=as_json)
         return {'messages': normalize.chat_messages(v['messages'])}
 
-    def screen(self, all_slots=False, as_json=False):
-        return normalize.screen(self.call('screen', all=all_slots, json=as_json))
+    def screen(self, all_slots=False, as_json=False, revision=False):
+        return normalize.screen(self.call('screen', all=all_slots, json=as_json, **({'revision': True} if revision else {})))
 
-    def click(self, clicks):
-        return normalize.click(self.call('click', clicks=[list(c) for c in clicks], maxMs=1000))
+    def click(self, clicks, guard=None):
+        if not guard:
+            return normalize.click(self.call('click', clicks=[list(c) for c in clicks], maxMs=1000))
+        try:  # its own op: a bot host from before guarded clicks refuses it instead of clicking unguarded
+            v = self.call('click_guarded', clicks=[list(c) for c in clicks], maxMs=1000, guard=guard)
+        except ClientError as e:
+            if 'unknown op click_guarded' in str(e):
+                raise ClientError(f'the bot host of this run predates clicks by item, so nothing was clicked; '
+                                  f'start a new run (`down`, then `up`) or click a slot')
+            raise
+        return {'stale': v['stale']} if v.get('stale') else normalize.click(v)
 
     def close(self):
         v = self.call('close')

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from . import camera, capture, client, common, drivers, players, recipes, uds
+from . import camera, capture, client, common, conditions, drivers, players, recipes, report, uds
 
 TERMINAL = ('failed', 'stopped')
 MCP_CALL = common.LIB_DIR / 'mcp-call.mjs'
@@ -930,13 +930,84 @@ def slot_args(driver, texts):
         die(str(e), 2)
 
 
-@player_cmd
-def cmd_click(a, run_dir, state, driver):
-    slot = None if a.slot is None else slot_args(driver, [a.slot])[0]
-    spec = client.click_spec(slot, right=a.right, middle=a.middle, shift=a.shift, double=a.double,
+def selector_of(a, what):
+    """The menu-item selector of --item/--name/--lore (and --screen as the title), or None;
+    a bad id or regex is a usage error."""
+    if a.item is None and a.name is None and a.lore is None:
+        return None
+    try:
+        return conditions.Selector(a.item, a.name, a.lore, a.screen)
+    except ValueError as e:
+        die(f'{what}: {e}', 2)
+
+
+def click_mode(a, slot):
+    return client.click_spec(slot, right=a.right, middle=a.middle, shift=a.shift, double=a.double,
                              drop=a.drop, drop_stack=a.drop_stack, hotbar=a.hotbar,
                              offhand=a.offhand, outside=a.outside)
-    click_and_report(a, driver, [spec])
+
+
+@player_cmd
+def cmd_click(a, run_dir, state, driver):
+    sel = selector_of(a, 'click')
+    if sel is None:
+        if a.screen is not None or a.timeout is not None:
+            die('click: --screen and --timeout go with --item, --name or --lore', 2)
+        slot = None if a.slot is None else slot_args(driver, [a.slot])[0]
+        return click_and_report(a, driver, [click_mode(a, slot)])
+    if a.slot is not None or a.outside:
+        die('click: give a slot or --item/--name/--lore, not both', 2)
+    click_mode(a, 0)  # a bad flag combination fails before any waiting
+    return click_item(a, driver, sel, conditions.DEFAULT_TIMEOUT if a.timeout is None else a.timeout)
+
+
+POLL_SECONDS = 0.2
+
+
+def pause(deadline):
+    """Sleep one poll interval, never past the deadline."""
+    time.sleep(max(0.0, min(POLL_SECONDS, deadline - time.monotonic())))
+
+
+def click_item(a, driver, sel, timeout):
+    """Wait for exactly one menu slot matching sel and click it once. More than one match fails
+    at once. The click carries a guard (the menu's window, title, revision and size and the stack)
+    so the driver sends it only into the menu it was selected in; one it proved unsent selects
+    again. --timeout 0 is one look, which may click; with a positive timeout no look starts and
+    no click is sent once the deadline has passed."""
+    deadline, first, last = time.monotonic() + timeout, True, 'nothing seen'
+
+    def timed_out():
+        die(f'click: timed out after {timeout:g} s waiting for {sel.describe()} (last: {last}); nothing clicked')
+    while True:
+        if not first and time.monotonic() >= deadline:
+            timed_out()
+        first = False
+        screen = driver.screen(revision=True)
+        hits, last = sel.find(screen)
+        if timeout > 0 and time.monotonic() > deadline:
+            if hits:
+                last = f'slot {", ".join(str(r["idx"]) for r in hits[:10])} matched after the deadline'
+            timed_out()
+        if len(hits) > 1:
+            die(f'click: {len(hits)} menu slots match {sel.describe()} '
+                f'({", ".join(str(r["idx"]) for r in hits[:10])}{", ..." if len(hits) > 10 else ""}); '
+                'nothing clicked: narrow it with --item, --name, --lore or --screen, or click a slot')
+        if hits:
+            row = hits[0]
+            guard = {'containerId': screen['containerId'], 'title': screen.get('title'),
+                     'revision': screen.get('revision'), 'size': screen.get('size'), 'slot': row['idx'],
+                     'item': conditions.fingerprint(row['item'])}
+            v = driver.click([click_mode(a, row['idx'])], guard=guard)
+            if not v.get('stale'):
+                if a.json:
+                    return print_json({**v, 'selected': {'slot': row['idx'], 'item': row['item']}})
+                print(f'clicked {row["idx"]}: {client.format_item(row["item"])}')
+                return print(client.format_changes(v['before'], v['after']))
+            last = f'{v["stale"]}; nothing clicked'
+        if time.monotonic() >= deadline:
+            timed_out()
+        pause(deadline)
 
 
 @player_cmd
@@ -1016,48 +1087,116 @@ def cmd_hotbar(a, run_dir, state, driver):
     print(f'hotbar {v["selected"] + 1}: {client.format_item(v["held"])}')
 
 
+def expect_kind(a):
+    """The one condition of `expect`; a usage error (exit 2) for none, several, or a flag that
+    belongs to another one."""
+    kinds = [k for k in ('chat', 'actionbar', 'title', 'inv', 'near') if getattr(a, k) is not None]
+    if a.no_screen:
+        kinds.append('no_screen')
+    if a.item is not None or a.name is not None or a.lore is not None:
+        kinds.append('menu_item')
+    elif a.screen is not None:
+        kinds.append('screen')
+    if len(kinds) != 1:
+        die('expect takes exactly one of --chat, --screen, --no-screen, --actionbar, --title, --inv, --near, '
+            'or a menu item (--item, --name, --lore; with --screen for its title)', 2)
+    kind = kinds[0]
+    if a.count is not None and kind != 'inv':
+        die('expect: --count goes with --inv', 2)
+    if a.count is not None and a.count < 1:
+        die('expect: --count takes a number >= 1', 2)
+    if a.tolerance is not None and kind != 'near':
+        die('expect: --tolerance goes with --near', 2)
+    if kind == 'near' and len(a.near) not in (2, 3):
+        die('expect: --near takes X Y Z or X Z', 2)
+    return kind
+
+
+def expect_check(a, kind, run_dir, driver):
+    """(what is awaited, check): check() -> (the line to print once it holds or None, what was
+    seen last)."""
+    if kind in ('chat', 'actionbar', 'title', 'screen'):
+        try:
+            rx = conditions.regex(f'--{kind}', getattr(a, kind))
+        except ValueError as e:
+            die(f'expect: {e}', 2)
+    if kind == 'chat':
+        marks = common.read_json(run_dir / 'marks.json', {})
+        since = marks.get(f'cmd:{driver.name}')
+        if since is None:  # no command yet: lines from now on
+            since = client.chat_mark(driver.chat(1)['messages'])
+
+        def check():
+            shown, _ = client.messages_since(driver.chat(chat_history_size(driver))['messages'], since)
+            hit = next((m['plain'] for m in shown if rx.search(client.strip(m.get('plain')))), None)
+            return (None if hit is None else f'chat: {client.strip(hit)}'), f'{len(shown)} new line(s)'
+        return f'a chat line /{rx.pattern}/', check
+    if kind in ('screen', 'no_screen'):
+        def check():
+            s = driver.screen()
+            last = screen_label(s) if s.get('open') else 'no screen open'
+            if kind == 'no_screen' and not s.get('open'):
+                return 'no screen open', last
+            if kind == 'screen' and s.get('open') and rx.search(client.strip(s.get('title') or '')):
+                return f'screen: {screen_label(s)}', last
+            return None, last
+        return ('no screen' if kind == 'no_screen' else f'a screen titled /{rx.pattern}/'), check
+    if kind == 'actionbar':
+        def check():
+            value = driver.hud().get('actionbar')
+            hit = value is not None and rx.search(client.strip(value))
+            return (f'actionbar: {client.strip(value)}' if hit else None), f'actionbar {client.quote(value or "")}'
+        return f'an action bar /{rx.pattern}/', check
+    if kind == 'title':
+        def check():
+            h = driver.hud()
+            value = ' | '.join(client.strip(x) for x in (h.get('title'), h.get('subtitle')) if x)
+            hit = (h.get('title') or h.get('subtitle')) and rx.search(value)
+            return (f'title: {value}' if hit else None), f'title {client.quote(value)}'
+        return f'a title /{rx.pattern}/', check
+    if kind == 'inv':
+        try:
+            wanted = conditions.item_id(a.inv)
+        except ValueError as e:
+            die(f'expect: --inv: {e}', 2)
+        count = a.count or 1
+
+        def check():
+            total, where = conditions.inventory_count(driver.inv(), wanted)
+            seen = f'{total} {wanted}' + (f' in {",".join(where)}' if where else '')
+            return (f'inventory: {seen}' if total >= count else None), seen
+        return f'at least {count} {wanted} in the inventory', check
+    if kind == 'near':
+        target = (a.near[0], a.near[1] if len(a.near) == 3 else None, a.near[-1])
+        tol = 1.0 if a.tolerance is None else a.tolerance
+
+        def check():
+            pos = (driver.hud().get('player') or {})
+            seen = f'at {conditions.format_pos(pos)}'
+            return (f'near: {seen}' if conditions.near(pos, target, tol) else None), seen
+        return f'the player within {tol:g} of {conditions.format_target(target)} on each axis', check
+    sel = selector_of(a, 'expect')
+
+    def check():
+        hits, last = sel.find(driver.screen())
+        lines = [f'menu item: {r["idx"]} {client.format_item(r["item"])}' for r in hits]
+        return ('\n'.join(lines) if hits else None), last
+    return sel.describe(), check
+
+
 @player_cmd
 def cmd_expect(a, run_dir, state, driver):
     """Wait until the condition holds; print what matched; exit 1 on timeout."""
-    kinds = [k for k in ('chat', 'screen', 'actionbar', 'title') if getattr(a, k) is not None]
-    if len(kinds) + bool(a.no_screen) != 1:
-        die('expect takes exactly one of --chat, --screen, --no-screen, --actionbar, --title', 2)
-    rx = re.compile(getattr(a, kinds[0])) if kinds else None
-    marks = common.read_json(run_dir / 'marks.json', {})
-    since = marks.get(f'cmd:{driver.name}') if a.chat is not None else None
-    if a.chat is not None and since is None:  # no command yet: lines from now on
-        since = client.chat_mark(driver.chat(1)['messages'])
-    deadline, last = time.monotonic() + a.timeout, None
+    want, check = expect_check(a, expect_kind(a), run_dir, driver)
+    deadline = time.monotonic() + a.timeout
     while True:
-        if a.chat is not None:
-            shown, _ = client.messages_since(driver.chat(chat_history_size(driver))['messages'], since)
-            hit = next((m['plain'] for m in shown if rx.search(client.strip(m.get('plain')))), None)
-            last = f'{len(shown)} new line(s)'
-            if hit is not None:
-                return print(f'chat: {client.strip(hit)}')
-        elif a.screen is not None or a.no_screen:
-            s = driver.screen()
-            last = screen_label(s) if s.get('open') else 'no screen open'
-            if a.no_screen and not s.get('open'):
-                return print('no screen open')
-            if a.screen is not None and s.get('open') and rx.search(client.strip(s.get('title') or '')):
-                return print(f'screen: {screen_label(s)}')
-        else:
-            h = driver.hud()
-            if a.actionbar is not None:
-                value = h.get('actionbar')
-                last = f'actionbar {client.quote(value or "")}'
-                if value is not None and rx.search(client.strip(value)):
-                    return print(f'actionbar: {client.strip(value)}')
-            else:
-                value = ' | '.join(client.strip(x) for x in (h.get('title'), h.get('subtitle')) if x)
-                last = f'title {client.quote(value)}'
-                if (h.get('title') or h.get('subtitle')) and rx.search(value):
-                    return print(f'title: {value}')
+        hit, last = check()
+        if hit is not None:
+            return print(hit)
         if time.monotonic() >= deadline:
-            print(f'expect: timed out after {a.timeout:g} s (last: {last})', file=sys.stderr)
+            print(f'expect: timed out after {a.timeout:g} s waiting for {want} (last: {last})', file=sys.stderr)
             return 1
-        time.sleep(0.2)
+        pause(deadline)
 
 
 def server_ops(run_dir):
@@ -1330,19 +1469,71 @@ def cmd_do(a):
     run_dir, state = resolve(a.run)
     player = player_of(state, a.as_)
     try:
+        if a.report is not None:
+            report.paths(state['evidence_dir'], a.report)
         steps = [(text, do_argv(text, state['run_id'], player['name'])) for text in a.steps]
     except ValueError as e:
         die(f'do: {e}', 2)
+    results, started, t0 = [], report.now(), time.monotonic()
+    try:
+        code = run_steps(steps, results)
+    except BaseException:  # an interrupted do still leaves its report; the interruption goes on
+        if a.report is not None:
+            save_do_report(a, state, player, steps, results, started, t0)
+        raise
+    if a.report is not None and not save_do_report(a, state, player, steps, results, started, t0) and not code:
+        code = 1
+    return code
+
+
+def step_label(argv):
+    """A `do` step's report name, from its parsed argv (the run and --as left out)."""
+    head = argv[0]
+    return report.label(head, argv[2:] if head in DO_RUN_STEPS else argv[4:])
+
+
+def run_steps(steps, results):
+    """Run `do` steps in order until one fails; append {step (its report label), status, exit,
+    seconds[, note]} per step run; the failing step's exit code, else 0."""
     for i, (text, argv) in enumerate(steps):
         print(f'# {text}', flush=True)
-        code = run_subcommand(argv)
-        sys.stdout.flush()
+        step_t0, code, note = time.monotonic(), None, None
+        try:
+            code = run_subcommand(argv)
+        except KeyboardInterrupt:
+            code, note = 130, 'interrupted'
+            raise
+        except BaseException as e:
+            code, note = 1, f'error: {type(e).__name__}'
+            raise
+        finally:
+            sys.stdout.flush()
+            results.append({'step': step_label(argv), 'status': 'failed' if code else 'passed', 'exit': code,
+                            'seconds': round(time.monotonic() - step_t0, 3), **({'note': note} if note else {})})
         if code:
             left = len(steps) - i - 1
             print(f'do: step {i + 1} failed (exit {code})' + (f'; {left} later step(s) not run' if left else ''),
                   file=sys.stderr)
             return code
     return 0
+
+
+def save_do_report(a, state, player, steps, results, started, t0):
+    """Write the --report files (later steps skipped); False, with the reason on stderr, if not."""
+    done = len(results)
+    last = results[-1] if results else None
+    how = 'was interrupted' if last and last.get('note') == 'interrupted' else 'failed'
+    rows = results + [{'step': step_label(argv), 'status': 'skipped', 'reason': f'not run: step {done} {how}'}
+                      for _, argv in steps[done:]]
+    doc = report.document(a.report, state['run_id'], player['name'], rows, started, time.monotonic() - t0,
+                          last['exit'] if last else 0)
+    try:
+        paths = report.save(state['evidence_dir'], a.report, doc)
+    except OSError as e:
+        print(f'do: report {a.report!r} not written: {e}', file=sys.stderr)
+        return False
+    print(f'do: report {paths[0]} {paths[1]}', file=sys.stderr)
+    return True
 
 
 def camera_status():
@@ -1993,9 +2184,17 @@ def parser():
     sy.add_argument('--wait', type=float, default=1.5, help='seconds to wait for chat (default 1.5)')
     sy.add_argument('--json', action='store_true')
     sy.set_defaults(fn=cmd_say)
-    ex = sub.add_parser('expect', help='wait for a chat line, screen, action bar or title; print the match',
-                        description='Exit 1 on timeout. --chat matches lines received since the '
-                                    "player's last cmd/say (else since expect started).")
+    ex = sub.add_parser('expect', help='wait for a chat line, screen, action bar, title, inventory item, '
+                                       'menu item or position; print the match',
+                        usage='mc-ai-e2e expect <run> [--as NAME] (--chat RX | --screen RX | --no-screen | '
+                              '--actionbar RX | --title RX | --inv ID [--count N] | --near X [Y] Z '
+                              '[--tolerance B] | [--item ID] [--name RX] [--lore RX] [--screen RX]) [--timeout S]',
+                        description='Exit 1 on timeout, naming what was awaited and what was seen last; '
+                                    'exit 2 for a bad flag, id or regex. --chat matches lines received '
+                                    "since the player's last cmd/say (else since expect started). "
+                                    '--item/--name/--lore select one stack of the open menu (not your '
+                                    'own inventory), all on the same stack; --screen with them also '
+                                    'requires the title.')
     ex.add_argument('run')
     ex.add_argument('--as', dest='as_', metavar='NAME', help='the player (default: the first)')
     ex.add_argument('--chat', metavar='REGEX')
@@ -2003,7 +2202,17 @@ def parser():
     ex.add_argument('--no-screen', action='store_true', help='no menu open')
     ex.add_argument('--actionbar', metavar='REGEX')
     ex.add_argument('--title', metavar='REGEX', help='title or subtitle')
-    ex.add_argument('--timeout', type=float, default=5.0, help='seconds (default 5)')
+    ex.add_argument('--inv', metavar='ID', help='an item in the inventory (0-35 and offhand; '
+                                                'diamond means minecraft:diamond)')
+    ex.add_argument('--count', type=int, metavar='N', help='--inv: at least N across all its stacks (default 1)')
+    ex.add_argument('--near', type=conditions.coordinate, nargs='+', metavar='C',
+                    help='the player within --tolerance of X Y Z, or X Z, on every axis')
+    ex.add_argument('--tolerance', type=conditions.tolerance, metavar='B', help='--near: blocks (default 1)')
+    ex.add_argument('--item', metavar='ID', help='a menu item with this id')
+    ex.add_argument('--name', metavar='REGEX', help="a menu item whose name matches")
+    ex.add_argument('--lore', metavar='REGEX', help='a menu item with a matching lore line')
+    ex.add_argument('--timeout', type=conditions.seconds, default=conditions.DEFAULT_TIMEOUT,
+                    help='seconds (default 5)')
     ex.set_defaults(fn=cmd_expect)
     pl = sub.add_parser('player', help='players of a run: add <name> [--op] | remove <name> | list [--json]')
     pl.add_argument('run')
@@ -2030,11 +2239,17 @@ def parser():
     ck = sub.add_parser('click', help='click a slot of the open container; print what changed',
                         usage='mc-ai-e2e click <run> <slot> [--right|--middle|--shift|--double|--drop|'
                               '--drop-stack|--offhand|--hotbar N] [--json]\n'
+                              '       mc-ai-e2e click <run> [--item ID] [--name RX] [--lore RX] [--screen RX] '
+                              '[--timeout S] [mode flags] [--json]\n'
                               '       mc-ai-e2e click <run> --outside [--right] [--json]',
                         description='Slots are the open menu\'s indices as `mc-ai-e2e screen` lists them. '
                                     '--offhand swaps the slot with the offhand (the offhand has no '
                                     'slot index in a container menu); --outside clicks outside the '
-                                    'window and takes no slot.')
+                                    'window and takes no slot. --item/--name/--lore click by item instead: '
+                                    'wait (--timeout, 5 s) until exactly one stack of the menu part (never '
+                                    'your own inventory) matches all of them, then click it once; several '
+                                    'matches or a timeout click nothing and exit 1. --screen also requires '
+                                    'the menu title.')
     ck.add_argument('run')
     ck.add_argument('--as', dest='as_', metavar='NAME', help='the player (default: the first)')
     ck.add_argument('slot', nargs='?', help='a slot index, or hotbar:1-9, inv:0-26 (resolved against the open menu)')
@@ -2042,6 +2257,11 @@ def parser():
                  '--outside', '--json'):
         ck.add_argument(flag, action='store_true')
     ck.add_argument('--hotbar', type=int, metavar='N', help='number-key swap with hotbar 1-9')
+    ck.add_argument('--item', metavar='ID', help='click the menu item with this id (diamond = minecraft:diamond)')
+    ck.add_argument('--name', metavar='REGEX', help='... whose name matches')
+    ck.add_argument('--lore', metavar='REGEX', help='... with a matching lore line')
+    ck.add_argument('--screen', metavar='REGEX', help='... in a menu whose title matches')
+    ck.add_argument('--timeout', type=conditions.seconds, metavar='S', help='seconds to wait for it (default 5)')
     ck.set_defaults(fn=cmd_click)
     dr = sub.add_parser('drag', help='drag the cursor stack across slots: <slot,slot,...>')
     dr.add_argument('run')
@@ -2119,14 +2339,18 @@ def parser():
     bl.set_defaults(fn=cmd_block)
     do = sub.add_parser('do', help="several steps in one call: each a player subcommand without run and --as, "
                                    "or 'console <command>' / 'log ...'; stops at the first failing step",
-                        usage="mc-ai-e2e do <run> [--as NAME] '<step>' '<step>' ...",
+                        usage="mc-ai-e2e do <run> [--as NAME] [--report NAME] '<step>' '<step>' ...",
                         description="Runs the steps in order through the player's current driver (bot or "
                                     "camera), printing each step's output under a '# <step>' line, and stops "
                                     "at the first failing step with its exit code. A step is what follows "
                                     "the run in a player command ('cmd sv --wait-screen', 'click hotbar:1', "
-                                    "'screen'), or 'console <command>' and 'log --mark' for the run.")
+                                    "'screen'), or 'console <command>' and 'log --mark' for the run. "
+                                    "--report NAME also writes NAME.junit.xml and NAME.report.json (each "
+                                    "step's status, exit code and time; later steps skipped) into the run's "
+                                    "evidence dir; the text of cmd, say, console, run and mc steps is left out.")
     do.add_argument('run')
     do.add_argument('--as', dest='as_', metavar='NAME', help='the player of every step (default: the first)')
+    do.add_argument('--report', metavar='NAME', help='write NAME.junit.xml and NAME.report.json into the evidence dir')
     do.add_argument('steps', nargs='+', metavar='STEP')
     do.set_defaults(fn=cmd_do)
     sh = sub.add_parser('shot', help="screenshot through the camera into the evidence dir; a bot player is "

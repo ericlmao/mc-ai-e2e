@@ -56,7 +56,16 @@ mc-ai-e2e do R [--as NAME] 'console minecraft:give e2e_tester stone 16' 'cmd sv 
 
 - `do` runs its steps in order through the player's driver, each under a `# <step>` line: player
   subcommands without the run and `--as`, `console <command>` and `log …`. It stops at the first
-  failing step with that step's exit code. One `do` instead of one call per step.
+  failing step with that step's exit code. One `do` instead of one call per step. `--report NAME`
+  (letters, digits, `_ . -`; first a letter or digit) also writes `NAME.junit.xml` and
+  `NAME.report.json` to the evidence dir for CI: each step's status, exit code and seconds, later
+  steps `skipped`; `cmd`, `say`, `console`, `run` and `mc` steps without their arguments. A report
+  not written is named on stderr (exit 1 only if all steps passed).
+- Menus by content: `click R --name '^Buy$' [--item ID] [--lore RX] [--screen RX]` waits (5 s) for
+  exactly one stack of the menu part (never your inventory) matching all of them on that stack and
+  clicks it once (mode flags as for a slot), only into that menu unchanged (else it looks again);
+  several matches or none click nothing, exit 1. A sent click is never repeated.
+  `expect R --name RX` etc. waits for such a stack without clicking.
 - Slot aliases (`click`, `drag`, `item`, `hover`): `hotbar:1`-`hotbar:9`, `inv:0`-`inv:26` and
   `offhand` name the player's own slots, resolved against the open menu (hotbar:1 is 81 in a
   54-slot menu, 54 in a 27-slot one, inventory slot 0 with none open); `screen` and `inv` show them.
@@ -117,18 +126,18 @@ mc-ai-e2e reload R [--pack build/pack.zip]       # F3+T; --pack: your pack (dir 
 |---|---|
 | `cmd R [--op] <command> [--wait S] [--wait-screen [S]] [--expect RX [--timeout S]] [--json]` | Run a command as typed in chat; prints the chat, action bar, title and screen change it caused within S s (1.5; a later reply is not a failure: `--expect` waits for it). `--wait-screen` waits up to S s (5) for a menu instead, exit 1 if none. `--expect` waits (10 s) for a matching chat line, action bar or title and prints it; exit 1 with what arrived. `--op` ops the player for this one command |
 | `say R <text> [--wait S] [--json]` | Plain chat (e.g. the answer to a chat prompt); waits for the server's echo (exit 1 without one: check `log R --grep`) |
-| `expect R (--chat RX \| --screen RX \| --no-screen \| --actionbar RX \| --title RX) [--timeout S]` | Wait (5 s) for the condition, print the match; exit 1 on timeout. `--chat` matches lines since the last `cmd`/`say` |
+| `expect R (--chat RX \| --screen RX \| --no-screen \| --actionbar RX \| --title RX \| --inv ID [--count N] \| --near X [Y] Z [--tolerance B] \| [--item ID] [--name RX] [--lore RX]) [--timeout S]` | Wait (5 s) for the condition, print the match; exit 1 on timeout naming what it saw last, 2 for a bad flag, id or regex. `--chat` matches lines since the last `cmd`/`say`. `--inv`: at least N (1) of the id across slots 0-35 and the offhand (`diamond` = `minecraft:diamond`). `--near`: every axis within B (1) blocks. `--item`/`--name`/`--lore`: a menu stack, as `click` selects it |
 | `chat R [--limit N] [--json] [--mark] [--since-mark]` | Recent chat (20 lines), or components with colours and click/hover events; `--mark` alone only sets the mark; `--since-mark` prints what came after it |
 | `screen R [--all] [--json]` | The open screen: title, slots with item, name and lore, cursor, widgets (identical items share a line; `--all` lists every slot). Exit 1 when none is open |
 | `item R cursor\|held\|offhand\|slot N [--component ID]... [--defaults] [--json]` | One item's data components as `key = value` (codec JSON). `slot N`: the open menu's slot, else the inventory's (0-35, 36-39 armour, 40 offhand). `--component` filters (`= absent` is an answer, exit 0; exit 1 for an empty or unknown slot); `--defaults` (camera) adds the type's own |
-| `click R <slot> [--right\|--middle\|--shift\|--double\|--drop\|--drop-stack\|--offhand\|--hotbar N] [--json]` | Click a slot of the open container; prints every changed slot, the cursor and a screen change. `click R --outside [--right]` clicks outside the window |
+| `click R <slot> [--right\|--middle\|--shift\|--double\|--drop\|--drop-stack\|--offhand\|--hotbar N] [--json]` | Click a slot of the open container; prints every changed slot, the cursor and a screen change. `click R --outside [--right]` clicks outside the window. `--item ID --name RX --lore RX [--screen RX] [--timeout S]` instead of the slot: the one matching menu stack (see Players) |
 | `drag R <slot,slot,...> [--right]` | Drag the cursor stack across slots (`--right`: one item each) |
 | `close R` | Close the open screen as Escape does |
 | `inv R [--json]` / `hud R [--json]` / `hotbar R <1-9>` | Inventory, armour, offhand, held item / action bar, title, boss bars, sidebar, tab list, position, health, resource pack / select a hotbar slot |
 | `rejoin R [--timeout S]` | Leave and join again (join and quit listeners) |
 | `player R add NAME [--op] \| remove NAME \| list [--json]` | Add, remove or list bot players |
 | `console R [--wait S] [--rcon\|--log] <command>` | Server console command; prints the reply, exit 1 on an error reply (with plugins the reply is read from the log) |
-| `do R [--as NAME] '<step>'...` | Several player steps and `console ...`/`log ...` steps in one call; stops at the first failure |
+| `do R [--as NAME] [--report NAME] '<step>'...` | Several player steps and `console ...`/`log ...` steps in one call; stops at the first failure |
 | `log R [--client] [--tail N] [--grep RX] [--mark] [--since-mark]` | Server `latest.log` (`--client`: the camera's, while the run holds it); `--mark` alone only sets the mark |
 | `look R` / `entities R [--range N] [--type ID]` / `block R <x> <y> <z>` | What the crosshair hits; nearby entities (id, type, name, position, health, held items, a dropped stack); a block's state and a sign's text. `--json` for all three |
 | `run R <recipe> key=value... [--json] [--timeout-ms N]` | World interaction (see Recipes) |
@@ -191,7 +200,7 @@ project: `~/.cache/mc-ai-e2e/evidence/<run>/`). It holds `build-identity.txt` (w
 commit, branch and dirty flag, Paper build, manifests, every jar with its sha256, source and
 `build-commit`; compare the sha256 with `sha256sum build/libs/<jar>` to prove which build ran),
 `<name>.jpg` per `shot`, `<name>.mp4` per `record`, `<name>.packets.log` per `packets`,
-`session.mp4` for `up --record`, and after
+`session.mp4` for `up --record`, `<name>.junit.xml` and `<name>.report.json` per `do --report`, and after
 `down` `server.log`, `players.log`, `supervisor.log` and the final `state.json`. A screenshot is
 evidence only once you have opened and looked at it.
 
