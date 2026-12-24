@@ -125,8 +125,9 @@ def load_config(project=None):
     if deps:
         # Snapshot absolute explicit project-scoped source so a detached supervisor never
         # resolves a prerelease lock against its different working directory.
-        if project is None:
-            raise SystemExit('players.dependency_dir requires a project root')
+        if project is None:  # set in the host file: a project profile means nothing outside one
+            config['players']['dependency_dir'] = ''
+            return config
         root = Path(project).resolve()
         source = (root / Path(deps).expanduser()).resolve()
         if not source.is_relative_to(root):

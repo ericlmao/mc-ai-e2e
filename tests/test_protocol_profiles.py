@@ -1,4 +1,5 @@
 """Exact protocol capability / local lock isolation. No bots or external connections."""
+import argparse
 import contextlib
 import io
 import json
@@ -8,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
-from mc_ai_e2e import common, render, setup, supervisor, uds  # noqa: E402
+from mc_ai_e2e import cli, common, lease, render, setup, supervisor, uds  # noqa: E402
 
 
 class ProtocolProfileTest(unittest.TestCase):
@@ -139,18 +141,121 @@ class ProtocolProfileTest(unittest.TestCase):
             c = common.merge(common.load_config(), tomllib.load(f))
         props = render.server_overrides(c, {'server': 1, 'rcon': 2}, 'x')
         self.assertIn('white-list=false', render.render_properties('white-list=true\n', props).splitlines())
+        # A project's list replaces the tuned JVM flags, and slots are shared by the whole host.
+        self.assertEqual(c['paper']['jvm_args'], common.load_config()['paper']['jvm_args'])
+        self.assertEqual(c['limits'], common.load_config()['limits'])
 
-    def test_26_4_requires_java_25(self):
-        c=common.load_config(); c['minecraft']['version']='26.4'
+    def test_java_minimum_published_by_papermc_applies(self):
+        c = common.load_config(); c['minecraft']['version'] = '26.4.1'
+        answers = {
+            '/versions/26.4.1/builds/latest': {'id': 3, 'downloads': {'server:default': {
+                'url': 'https://x/paper.jar', 'checksums': {'sha256': 'abc'}}}},
+            '/versions/26.4.1': {'version': {'java': {'version': {'minimum': 25}}}}}
+        def urlopen(request, timeout):
+            body = next(v for k, v in answers.items() if request.full_url.endswith(k))
+            return contextlib.closing(io.BytesIO(json.dumps(body).encode()))
+        java = subprocess.CompletedProcess([], 0, '', 'java version "21.0.1"')
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(common, 'cache_home', return_value=Path(t)), \
+             mock.patch.object(setup.urllib.request, 'urlopen', side_effect=urlopen), \
+             mock.patch.object(setup, 'fetch', side_effect=lambda url, dest, *a: dest.write_text('') if dest.name.startswith('paper-') else None), \
+             mock.patch.object(setup, 'install_players'), \
+             mock.patch.object(setup, 'player_compatibility', return_value=(True, 'ok')), \
+             mock.patch.object(setup, 'build_template') as template, \
+             mock.patch.object(setup.subprocess, 'run', return_value=java):
+            setup.paper_dir(c).mkdir(parents=True)
+            self.assertTrue(setup.java_compatibility(c)[0])  # nothing recorded yet
+            with self.assertRaisesRegex(SystemExit, r'Paper 26\.4\.1: Java 21; requires Java 25\+'):
+                setup.setup(c, quiet_if_ready=True)
+            template.assert_not_called()
+            self.assertEqual(common.read_json(setup.resolved_path(c))['java_minimum'], 25)
+            self.assertFalse(setup.java_compatibility(c)[0])  # a warm cache needs no network to refuse
+            with mock.patch.object(setup.urllib.request, 'urlopen', side_effect=OSError('offline')):
+                self.assertIsNone(setup.published_java_minimum(c))
+
+    def test_camera_pins_follow_the_base_configuration(self):
+        text = common.BASE_CONFIG.read_text().replace('version = "1.21.11"', 'version = "1.21.12"')
+        with tempfile.TemporaryDirectory() as t:
+            bumped = Path(t) / 'base.toml'; bumped.write_text(text)
+            with mock.patch.object(common, 'BASE_CONFIG', bumped):
+                c = common.load_config()
+                self.assertEqual(setup.camera_compatibility(c), (True, 'camera explicitly configured for 1.21.12'))
+                c['minecraft']['version'] = c['camera']['minecraft_version'] = '1.21.13'
+                self.assertIn('stock 1.21.12 mod pin', setup.camera_compatibility(c)[1])
+
+    def test_host_level_profile_is_ignored_outside_a_project(self):
+        with tempfile.TemporaryDirectory() as t:
+            host = Path(t) / 'config.toml'; host.write_text('[players]\ndependency_dir = "e2e/deps"\n')
+            with mock.patch.dict(os.environ, {'MC_AI_E2E_CONFIG': str(host)}):
+                self.assertEqual(setup.players_source(common.load_config()), setup.PLAYERS_SRC)
+                self.assertEqual(common.load_config(t)['players']['dependency_dir'],
+                                 str((Path(t) / 'e2e/deps').resolve()))
+
+    def doctor(self, config, home):
+        out = io.StringIO()
+        with mock.patch.object(common, 'cache_home', return_value=home), \
+             mock.patch.object(common, 'runtime_dir', return_value=home), \
+             mock.patch.object(cli, 'project_config', return_value=config), \
+             mock.patch.object(cli, 'systemd_user_ok', return_value=False), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_doctor(argparse.Namespace()), 1)
+        return out.getvalue()
+
+    def test_doctor_reports_a_missing_profile_and_probes_once(self):
+        with tempfile.TemporaryDirectory() as t:
+            c = common.load_config(); c['players']['dependency_dir'] = str(Path(t) / 'absent')
+            text = self.doctor(c, Path(t))
+            self.assertIn('FAIL bot dependency profile: setup: bot dependency profile missing', text)
+            self.assertIn('node >= 20', text)
+            c['players']['dependency_dir'] = ''
+            with mock.patch.object(setup, 'players_ok', return_value=True), \
+                 mock.patch.object(setup, 'player_compatibility', return_value=(False, 'no schema')) as probe:
+                self.assertIn('FAIL exact bot protocol: no schema', self.doctor(c, Path(t)))
+                probe.assert_called_once()
+
+    def test_profile_with_local_dependencies_is_refused(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(common, 'cache_home', return_value=Path(t) / 'home'):
+            d = self.profile(Path(t))
+            (d / 'package-lock.json').write_text(json.dumps({'packages': {
+                '': {}, 'node_modules/a': {'resolved': 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'},
+                'node_modules/b': {'resolved': 'file:vendor/b-1.0.0.tgz'},
+                'node_modules/@s/c': {'resolved': 'vendor/c', 'link': True}}}))
+            c = common.load_config(); c['players']['dependency_dir'] = str(d)
+            with mock.patch.object(setup.subprocess, 'run') as npm, \
+                 self.assertRaisesRegex(SystemExit, r'local dependencies \(@s/c, b\)'):
+                setup.install_players(c)
+            npm.assert_not_called()
+        self.assertEqual(setup.local_dependencies(setup.PLAYERS_SRC), [])
+        self.assertEqual(setup.local_dependencies(
+            Path(__file__).resolve().parents[1] / 'examples' / 'experimental-26.4' / 'players'), [])
+
+    def test_lease_refuses_a_disabled_camera(self):
+        c = common.load_config(); c['camera']['enabled'] = False
+        held = lease.CameraLease.__new__(lease.CameraLease)
+        held.sup = types.SimpleNamespace(config=c)
+        with self.assertRaises(supervisor.RunFailed) as e:
+            held.on('e2e_tester')
+        self.assertIn('camera disabled', e.exception.reason)
+
+    def test_min_java_raises_the_java_requirement(self):
+        c=common.load_config(); c['paper']['min_java']=25
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', 'java version "21.0.1"')):
             self.assertEqual(setup.java_compatibility(c), (False, 'Java 21; requires Java 25+'))
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', 'java version "25.0.2"')):
             self.assertTrue(setup.java_compatibility(c)[0])
 
     def test_ipc_probe_fails_without_allocating_server(self):
-        with mock.patch.object(uds.socket, 'socket', side_effect=PermissionError('denied')):
-            ok, detail=uds.availability()
-            self.assertFalse(ok); self.assertIn('local Unix-domain socket unavailable', detail)
+        with tempfile.TemporaryDirectory() as t:
+            runs = Path(t) / 'runs'
+            with mock.patch.object(uds.socket, 'socket', side_effect=PermissionError('denied')):
+                ok, detail=uds.availability(runs)
+                self.assertFalse(ok); self.assertIn('local Unix-domain socket unavailable', detail)
+            self.assertEqual(list(runs.iterdir()), [])
+
+    def test_ipc_probe_binds_where_a_run_does(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(uds.availability(Path(t) / 'runs'), (True, 'local Unix-domain socket available'))
+            self.assertEqual(list((Path(t) / 'runs').iterdir()), [])
+            ok, detail = uds.availability(Path(t) / ('x' * 100))  # over the AF_UNIX path limit
+            self.assertFalse(ok); self.assertIn('too long', detail)
 
     def test_node_probe_metadata_only_is_not_enough(self):
         with tempfile.TemporaryDirectory() as t:

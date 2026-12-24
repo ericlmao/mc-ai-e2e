@@ -313,9 +313,6 @@ def create_run(a):
     from . import setup  # lazy: keep `mc-ai-e2e mc` start-up light
     project = project_or_die(required=bool(a.module))
     config = common.load_config(project)
-    ipc_ok, ipc_detail = uds.availability()
-    if not ipc_ok:
-        die(f'{ipc_detail}; run needs local IPC (no server started)')
     if a.client and a.no_client:
         die('--client and --no-client exclude each other', 2)
     if a.client:
@@ -327,6 +324,9 @@ def create_run(a):
     problem = common.cache_home_problem()
     if problem:  # before anything is written into the cache home
         die(problem)
+    ipc_ok, ipc_detail = uds.availability(common.runs_dir())
+    if not ipc_ok:
+        die(f'{ipc_detail}; run needs local IPC (no server started)')
     try:
         plan = [] if a.no_client else players.plan(a.player or [config['players']['default']],
                                                    client=a.client, op=a.op)
@@ -1782,8 +1782,6 @@ def cmd_doctor(a):
         checks.append(('camera', True, 'disabled (bot-only)'))
     nv = version_of(['node', '--version'], r'v(\d+)')
     checks.append(('node >= 20', nv is not None and nv >= 20, f'node {nv}'))
-    ipc_ok, ipc_detail = uds.availability()
-    checks.append(('local IPC', ipc_ok, ipc_detail))
     sd = systemd_user_ok()
     if sd:
         probe = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', '--wait',
@@ -1795,13 +1793,19 @@ def cmd_doctor(a):
         glob.glob('/usr/lib/*/dri/libdril_dri.so')
     if config['camera'].get('enabled', True):
         checks.append(('Mesa llvmpipe', bool(llvm), llvm[0] if llvm else 'no swrast/gallium driver'))
-    if setup.players_ok(config):
-        probe_ok, probe_detail = setup.player_compatibility(config)
-        checks.append(('exact bot protocol', probe_ok, probe_detail))
+    try:
+        setup.players_source(config)
+        if setup.players_ok(config):
+            probe_ok, probe_detail = setup.player_compatibility(config)
+            checks.append(('exact bot protocol', probe_ok, probe_detail))
+    except SystemExit as e:
+        checks.append(('bot dependency profile', False, str(e)))
     home = common.cache_home().resolve()
     checks.append(('cache on disk', not str(home).startswith(('/tmp', '/dev/shm')), str(home)))
     problem = common.cache_home_problem(home)
     checks.append(('cache is not a checkout', problem is None, problem or 'ok'))
+    if problem is None:  # the check binds a socket where runs do
+        checks.append(('local IPC', *uds.availability(common.runs_dir())))
     ok, missing = setup.ready_state(config)
     checks.append(('cache installed', ok, 'complete' if ok else 'missing ' + ', '.join(missing) + ' (run mc-ai-e2e setup)'))
     for name, good, detail in checks:
@@ -1934,6 +1938,11 @@ def selftest_bots(a, run_dir, state, results):
             times.append((time.monotonic() - t) * 1000)
         latency[name] = round(sorted(times)[2])
     print(f'selftest: median ms per driver call (no CLI start-up): {latency}')
+    from . import setup
+    camera_ok, detail = setup.camera_compatibility(common.read_json(Path(run_dir) / 'config.json'))
+    if not camera_ok:
+        print(f'selftest: SKIP shot --do through the camera: {detail}')
+        return
     # One picture through the camera: the bot is handed over, the step opens the chest on the
     # real client, the picture is taken, and the bot takes the player back.
     started = time.monotonic()

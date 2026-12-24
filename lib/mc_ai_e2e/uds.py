@@ -8,12 +8,22 @@ class ChannelError(Exception):
     pass
 
 
-def availability():
-    """Report whether the host permits the required local Unix socket. No fallback to TCP
-    or changed exposure; check before allocating a run or starting Paper."""
+def availability(runs):
+    """Report whether a run under `runs` could serve its local Unix sockets: bind, listen and connect
+    on a path as long as a run's own. No fallback to TCP or changed exposure; check before
+    allocating a run or starting Paper."""
+    import os
+    import tempfile
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
-            pass
+        os.makedirs(runs, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.ipc-ok-', dir=runs) as d, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            path = os.path.join(d, 'control.sock')
+            server.bind(path)
+            server.listen(1)
+            peer.settimeout(5)
+            peer.connect(path)
         return True, 'local Unix-domain socket available'
     except (OSError, AttributeError) as e:
         return False, f'local Unix-domain socket unavailable: {e}'

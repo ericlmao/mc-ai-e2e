@@ -20,7 +20,8 @@ module_prefix = ""
 version = "1.21.11"
 
 [paper]
-# Set 25 for calendar-release servers such as 26.4; the default 1.21.11 uses 21.
+# Oldest Java accepted. The minimum PaperMC publishes for the version applies as well (26.4: 25);
+# `setup` records it with the resolved build.
 min_java = 21
 # "latest" resolves through the PaperMC fill API on the first `setup` and on `setup --refresh`
 # only; the result is kept in <cache>/paper/<mc>/resolved.json and every later `up` reuses it
@@ -143,7 +144,8 @@ ready_command_reject = "(?i)unknown|incorrect|invalid|expected|error"
 # gives the first one a real client. One Node process holds all bots of a run.
 [players]
 # Optional directory containing a reviewed package.json and package-lock.json.
-# Relative to the project root; empty preserves the harness published dependency lock.
+# Relative to the project root and ignored outside a project; empty preserves the harness published
+# dependency lock. Its packages come from the registry or immutable URLs, never file: paths.
 dependency_dir = ""
 default = "e2e_tester"
 # V8 old-space limit of the bot host in MB. Near the live set V8 collects without end: 48 spun at

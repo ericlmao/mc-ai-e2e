@@ -156,8 +156,19 @@ def players_dir(config=None):
 
 
 def players_ok(config=None):
-    stamp = players_dir(config) / '.mc-ai-e2e-installed'
-    return stamp.is_file() and stamp.read_text().strip() == players_key(config)
+    try:
+        key = players_key(config)
+    except SystemExit:  # no profile, so nothing installed from it; install_players says what is wrong
+        return False
+    stamp = common.cache_home() / 'players' / key / '.mc-ai-e2e-installed'
+    return stamp.is_file() and stamp.read_text().strip() == key
+
+
+def local_dependencies(source):
+    """Packages of a lock that npm would take from the profile directory (file: and links)."""
+    packages = common.read_json(source / 'package-lock.json', {}).get('packages', {})
+    return sorted(name.rsplit('node_modules/', 1)[-1] for name, p in packages.items()
+                  if p.get('link') or str(p.get('resolved', '')).startswith('file:'))
 
 
 def install_players(config=None):
@@ -165,13 +176,17 @@ def install_players(config=None):
     if players_ok(config):
         return
     source, dest = players_source(config), players_dir(config)
+    local = local_dependencies(source)
+    if local:  # only the two files are copied and hashed, so npm would not find these
+        raise SystemExit(f'setup: {source / "package-lock.json"} has local dependencies ({", ".join(local)}); '
+                         'pin a registry version or an immutable URL')
     part = dest.with_name(dest.name + '.part')
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir(parents=True)
     for name in ('package.json', 'package-lock.json'):
         shutil.copy2(source / name, part / name)
     npm = ['npm', 'ci', '--no-audit', '--no-fund', '--omit=dev', '--prefix', str(part)]
-    # Locally packed prerelease dependencies must be build-ready. Do not silently execute
+    # Prerelease dependencies must be build-ready. Do not silently execute
     # custom package install scripts or change the configured lock.
     if source != PLAYERS_SRC:
         npm.insert(2, '--ignore-scripts')
@@ -203,15 +218,16 @@ def camera_compatibility(config):
     camera = config['camera']
     if not camera.get('enabled', True):
         return False, 'camera disabled for this run (bot-only)'
+    with open(common.BASE_CONFIG, 'rb') as f:
+        base = tomllib.load(f)
+    stock = base['camera']['minecraft_version']
     version = config['minecraft']['version']
-    pinned = camera.get('minecraft_version', '1.21.11')
+    pinned = camera.get('minecraft_version', stock)
     if version != pinned:
         return False, f'camera mods pinned for {pinned}, not {version}; disable camera or pin matching client mods'
-    if version != '1.21.11':
-        with open(common.BASE_CONFIG, 'rb') as f:
-            base = tomllib.load(f)
-        if any(config['tools'][name]['sha256'] == base['tools'][name]['sha256'] for name in CAMERA_MODS):
-            return False, f'camera version {version} still uses a stock 1.21.11 mod pin; pin every compatible mod'
+    if version != stock and any(config['tools'][name]['sha256'] == base['tools'][name]['sha256']
+                                for name in CAMERA_MODS):
+        return False, f'camera version {version} still uses a stock {stock} mod pin; pin every compatible mod'
     return True, f'camera explicitly configured for {version}'
 
 
@@ -234,6 +250,17 @@ def resolve_paper_build(config):
         if build.isdigit() and (paper_dir(config) / f'paper-{build}.jar').is_file():
             return int(build), None, None
         raise SystemExit(f'setup: cannot resolve Paper build {build}: {e}')
+
+
+def published_java_minimum(config):
+    """The Java version PaperMC requires for the Minecraft version; None when its API does not say."""
+    url = config['paper']['api'].split('/builds/')[0].format(mc=config['minecraft']['version'], build='')
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return int(json.load(response)['version']['java']['version']['minimum'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def paper_dir(config):
@@ -263,8 +290,11 @@ def install_paper(config, refresh=False):
         jar = paper_dir(config) / f'paper-{build}.jar'
         if url:
             fetch(url, jar, sha)
+        java_minimum = ((published_java_minimum(config) if url else None)
+                        or common.read_json(resolved_path(config), {}).get('java_minimum'))
         rec = {'requested': str(config['paper']['build']), 'build': build,
-               'sha256': sha or common.sha256(jar), 'url': url, 'resolved_at': time.strftime('%FT%T%z')}
+               'sha256': sha or common.sha256(jar), 'url': url, 'resolved_at': time.strftime('%FT%T%z'),
+               'java_minimum': java_minimum}
         common.write_json(resolved_path(config), rec)
     return rec['build'], paper_dir(config) / f'paper-{rec["build"]}.jar', rec
 
@@ -274,7 +304,9 @@ def java():
 
 
 def java_compatibility(config):
-    wanted = max(int(config['paper'].get('min_java', 21)), 25 if config['minecraft']['version'] == '26.4' else 21)
+    """Compare the host's Java with paper.min_java and the minimum install_paper recorded."""
+    published = common.read_json(resolved_path(config), {}).get('java_minimum')
+    wanted = max(int(config['paper'].get('min_java', 21)), int(published or 0))
     try:
         result = subprocess.run([java(), '-version'], capture_output=True, text=True, timeout=10)
         m = re.search(r'version "(\d+)', result.stdout + result.stderr)
@@ -449,7 +481,12 @@ def setup(config, quiet_if_ready=False, refresh=False, need_players=True):
             held = slots.describe_holders(max(1, int(config['limits']['slots'])))
             if held:  # runs symlink libraries/ and versions/ from the template being replaced
                 raise SystemExit(f'setup --refresh: stop the running runs first ({held})')
+        resolving = refresh or cached_paper(config) is None
         build, jar, rec = install_paper(config, refresh)
+        if resolving:  # PaperMC's own Java minimum is known only now
+            ok, detail = java_compatibility(config)
+            if not ok:
+                raise SystemExit(f'setup: Paper {config["minecraft"]["version"]}: {detail}')
         if with_camera:
             install_client(config)
             install_mappings(config)
@@ -478,10 +515,6 @@ def ready_state(config):
             missing.append('mappings')
     if not players_ok(config):
         missing.append('players')
-    else:
-        ok, detail = player_compatibility(config)
-        if not ok:
-            missing.append(f'bot protocol: {detail}')
     if not list((home / 'server-template').glob(f'{config["minecraft"]["version"]}-*/{TEMPLATE_STAMP}')):
         missing.append('server-template')
     return not missing, missing

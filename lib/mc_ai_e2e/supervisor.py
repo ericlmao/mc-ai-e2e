@@ -679,9 +679,6 @@ class Supervisor:
         try:
             if self.state['state'] not in USABLE:
                 raise RunFailed(f'run is {self.state["state"]}, not ready')
-            ok, detail = setup.camera_compatibility(self.config)
-            if not ok:
-                raise RunFailed(detail)
             name = players.find(self.state, req.get('player'))['name']
             wait = req.get('wait_seconds')
             timings = self.camera.on(name, wait_seconds=None if wait is None else float(wait), report=report,
