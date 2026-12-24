@@ -20,6 +20,8 @@ module_prefix = ""
 version = "1.21.11"
 
 [paper]
+# Set 25 for calendar-release servers such as 26.4; the default 1.21.11 uses 21.
+min_java = 21
 # "latest" resolves through the PaperMC fill API on the first `setup` and on `setup --refresh`
 # only; the result is kept in <cache>/paper/<mc>/resolved.json and every later `up` reuses it
 # without network access. A number pins the build.
@@ -140,6 +142,9 @@ ready_command_reject = "(?i)unknown|incorrect|invalid|expected|error"
 # Protocol-bot players (lib/players/bot-host.mjs): every player of a run unless `up --client`
 # gives the first one a real client. One Node process holds all bots of a run.
 [players]
+# Optional directory containing a reviewed package.json and package-lock.json.
+# Relative to the project root; empty preserves the harness published dependency lock.
+dependency_dir = ""
 default = "e2e_tester"
 # V8 old-space limit of the bot host in MB. Near the live set V8 collects without end: 48 spun at
 # 1.9-2.4 cores with ONE bot (the spike's 64 at 3 cores with four), 32 ran out of memory. 96 idles
@@ -175,6 +180,10 @@ idle_after_seconds = 15
 # The camera: the host's one real client (unit mc-ai-e2e-camera), leased to one run at a time for
 # pictures, video, `mc` and `run`. It is started by the first lease and owned by no run.
 [camera]
+# Camera mods below are pinned for 1.21.11. Disable camera for bot-only protocol work,
+# or explicitly pin matching mods and set minecraft_version to the tested client version.
+enabled = true
+minecraft_version = "1.21.11"
 # DebugBridge port of the camera client (the mod binds only 9876-9886).
 bridge_port = 9886
 # Limits of the camera unit (Xvfb, the client JVM, its MCP bridge and the camera's supervisor).

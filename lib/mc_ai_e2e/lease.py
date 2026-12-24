@@ -120,6 +120,10 @@ class CameraLease:
 
     def on(self, name, hold=False, wait_seconds=None, report=print, cancelled=lambda: False):
         """Show player `name` through the camera; return the timings."""
+        from . import setup
+        ok, detail = setup.camera_compatibility(self.sup.config)
+        if not ok:
+            raise self.fail(detail)
         if self.held:
             if self.player == name:
                 return {'already': True}

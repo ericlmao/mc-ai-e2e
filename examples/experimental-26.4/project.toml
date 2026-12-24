@@ -1,0 +1,15 @@
+[minecraft]
+version = "26.4"
+[paper]
+build = 71
+min_java = 25
+heap = "1G"
+template_heap = "1G"
+jvm_args = ["-Xms256M", "-XX:ActiveProcessorCount=2"]
+[players]
+dependency_dir = "e2e/players-26.4"
+node_heap_mb = 192
+[camera]
+enabled = false
+[limits]
+slots = 1

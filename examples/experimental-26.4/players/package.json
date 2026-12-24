@@ -1,0 +1,26 @@
+{
+  "name": "mc-ai-e2e-players-26-4-experimental",
+  "private": true,
+  "description": "Opt-in exact prerelease 26.4 protocol verification; underlying Prismarine PRs unmerged",
+  "type": "module",
+  "dependencies": {
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/e8c58c85d54b281bf0d93a18a27b38bf659a9d5f",
+    "minecraft-protocol": "https://codeload.github.com/VolmitSoftware/node-minecraft-protocol/tar.gz/28a372c855c6f7d7b246bf0e38af41f3a89ca765",
+    "mineflayer": "https://codeload.github.com/VolmitSoftware/mineflayer/tar.gz/9257eb282d4429ff700a9f00d3a943a5549cf079",
+    "prismarine-chat": "1.13.0",
+    "prismarine-item": "https://codeload.github.com/VolmitSoftware/prismarine-item/tar.gz/fceda3be1e8bed07b52d83abe19dfb9b7a4eae85",
+    "prismarine-nbt": "2.8.0",
+    "vec3": "0.1.10",
+    "prismarine-chunk": "https://codeload.github.com/VolmitSoftware/prismarine-chunk/tar.gz/1396cfd968654dc932b7eaf0a496787075862f0b",
+    "prismarine-physics": "https://codeload.github.com/VolmitSoftware/prismarine-physics/tar.gz/7903a28bd3f9045a6e5db9c01a4d2cfb66a1b202",
+    "prismarine-windows": "https://codeload.github.com/VolmitSoftware/prismarine-windows/tar.gz/d75a506daa080d10f2045036cd0568a1db604535"
+  },
+  "overrides": {
+    "minecraft-data": "$minecraft-data",
+    "minecraft-protocol": "$minecraft-protocol",
+    "prismarine-chunk": "$prismarine-chunk",
+    "prismarine-item": "$prismarine-item",
+    "prismarine-physics": "$prismarine-physics",
+    "prismarine-windows": "$prismarine-windows"
+  }
+}

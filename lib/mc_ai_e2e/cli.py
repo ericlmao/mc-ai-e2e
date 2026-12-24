@@ -301,7 +301,7 @@ def git_identity(project):
 def render_build_identity(identity, state):
     lines = [f'git commit: {identity["commit"]}', f'git branch: {identity["branch"]}',
              f'git dirty: {str(identity["dirty"]).lower()}',
-             f'paper: {state.get("paper_build")}']
+             f'paper: {state.get("paper_build")}', f'bot dependencies: {state.get("players_lock") or "none"}']
     lines += [f'manifest: {m}' for m in state.get('manifests', [])]
     lines += [f'jar: {j["name"]} sha256={j["sha256"]} {j["kind"]} {j.get("module") or j.get("url") or j["source"]}'
               + (f' build-commit={j["build_commit"]}' if j.get('build_commit') else '')
@@ -313,8 +313,15 @@ def create_run(a):
     from . import setup  # lazy: keep `mc-ai-e2e mc` start-up light
     project = project_or_die(required=bool(a.module))
     config = common.load_config(project)
+    ipc_ok, ipc_detail = uds.availability()
+    if not ipc_ok:
+        die(f'{ipc_detail}; run needs local IPC (no server started)')
     if a.client and a.no_client:
         die('--client and --no-client exclude each other', 2)
+    if a.client:
+        ok, detail = setup.camera_compatibility(config)
+        if not ok:
+            die(detail, 2)
     if a.record and not a.client:
         die('--record films the real client: add --client', 2)
     problem = common.cache_home_problem()
@@ -328,7 +335,7 @@ def create_run(a):
     jars, overlays, extras = collect_plugins(a, setup, project, config)
     config['paper']['heap'], config['paper']['memory_high'], memory_line = \
         server_memory(config, extras.pop('module_memory'))
-    info = setup.setup(config, quiet_if_ready=True)
+    info = setup.setup(config, quiet_if_ready=True, with_players=bool(plan))
     run_id = common.new_run_id()
     run_dir = common.runs_dir() / run_id
     for sub in ('tmp', 'requests'):
@@ -341,6 +348,7 @@ def create_run(a):
              'player': plan[0]['name'] if plan else None, 'players': plan, 'jars': jars, **extras,
              'git': identity,
              'paper_build': info['paper_build'], 'paper': info['paper'], 'template': info['template'],
+             'players_lock': info.get('players_lock'), 'players_modules': info.get('players_modules'),
              'run_dir': str(run_dir), 'evidence_dir': str(evidence), 'pids': {},
              'server_memory': memory_line,
              'timings': {'created': common.now()},
@@ -1763,11 +1771,18 @@ def cmd_doctor(a):
     from . import setup, slots  # lazy: keep `mc-ai-e2e mc` start-up light
     config, problems = project_config(), []
     checks = []
-    jv = version_of([setup.java(), '-version'], r'version "(\d+)')
-    checks.append(('java >= 21', jv is not None and jv >= 21, f'java {jv}'))
-    checks.append(('Xvfb', shutil.which('Xvfb') is not None, shutil.which('Xvfb') or 'missing'))
+    java_ok, java_detail = setup.java_compatibility(config)
+    checks.append(('java version', java_ok, java_detail))
+    if config['camera'].get('enabled', True):
+        checks.append(('Xvfb', shutil.which('Xvfb') is not None, shutil.which('Xvfb') or 'missing'))
+        camera_ok, camera_detail = setup.camera_compatibility(config)
+        checks.append(('camera version', camera_ok, camera_detail))
+    else:
+        checks.append(('camera', True, 'disabled (bot-only)'))
     nv = version_of(['node', '--version'], r'v(\d+)')
     checks.append(('node >= 20', nv is not None and nv >= 20, f'node {nv}'))
+    ipc_ok, ipc_detail = uds.availability()
+    checks.append(('local IPC', ipc_ok, ipc_detail))
     sd = systemd_user_ok()
     if sd:
         probe = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', '--wait',
@@ -1777,7 +1792,11 @@ def cmd_doctor(a):
     checks.append(('systemd-run --user services', sd, 'ok' if sd else 'unavailable: runs fall back to a detached supervisor'))
     llvm = glob.glob('/usr/lib/*/dri/swrast_dri.so') + glob.glob('/usr/lib/*/libgallium*.so') + \
         glob.glob('/usr/lib/*/dri/libdril_dri.so')
-    checks.append(('Mesa llvmpipe', bool(llvm), llvm[0] if llvm else 'no swrast/gallium driver'))
+    if config['camera'].get('enabled', True):
+        checks.append(('Mesa llvmpipe', bool(llvm), llvm[0] if llvm else 'no swrast/gallium driver'))
+    if setup.players_ok(config):
+        probe_ok, probe_detail = setup.player_compatibility(config)
+        checks.append(('exact bot protocol', probe_ok, probe_detail))
     home = common.cache_home().resolve()
     checks.append(('cache on disk', not str(home).startswith(('/tmp', '/dev/shm')), str(home)))
     problem = common.cache_home_problem(home)

@@ -8,6 +8,17 @@ class ChannelError(Exception):
     pass
 
 
+def availability():
+    """Report whether the host permits the required local Unix socket. No fallback to TCP
+    or changed exposure; check before allocating a run or starting Paper."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM):
+            pass
+        return True, 'local Unix-domain socket available'
+    except (OSError, AttributeError) as e:
+        return False, f'local Unix-domain socket unavailable: {e}'
+
+
 def encode(message):
     """One request or response line."""
     return (json.dumps(message, separators=(',', ':')) + '\n').encode()

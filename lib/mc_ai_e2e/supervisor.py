@@ -489,7 +489,15 @@ class Supervisor:
         sock = players.socket_path(self.state)
         sock.unlink(missing_ok=True)
         conf = self.config['players']
-        env = dict(os.environ, PLAYERS_MODULES=str(setup.players_dir()), PLAYERS_SOCKET=str(sock),
+        # New runs record the exact installed cache so project profile edits cannot silently
+        # change dependencies of a queued/restarted run.
+        modules = Path(self.state.get('players_modules') or setup.players_dir(self.config))
+        expected = self.state.get('players_lock')
+        if expected is not None:
+            stamp = modules / '.mc-ai-e2e-installed'
+            if modules != common.cache_home() / 'players' / expected or not stamp.is_file() or stamp.read_text().strip() != expected:
+                raise RunFailed("the run's pinned bot dependency cache is unavailable or changed")
+        env = dict(os.environ, PLAYERS_MODULES=str(modules), PLAYERS_SOCKET=str(sock),
                    MC_VERSION=self.config['minecraft']['version'], VIEW_DISTANCE=str(conf['view_distance']),
                    CHAT_LINES=str(conf['chat_lines']))
         cmd = ['node', f'--max-old-space-size={int(conf["node_heap_mb"])}',
@@ -669,6 +677,9 @@ class Supervisor:
         try:
             if self.state['state'] not in USABLE:
                 raise RunFailed(f'run is {self.state["state"]}, not ready')
+            ok, detail = setup.camera_compatibility(self.config)
+            if not ok:
+                raise RunFailed(detail)
             name = players.find(self.state, req.get('player'))['name']
             wait = req.get('wait_seconds')
             timings = self.camera.on(name, wait_seconds=None if wait is None else float(wait), report=report,

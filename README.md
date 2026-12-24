@@ -575,3 +575,35 @@ server template.
 ## License
 
 [MIT](LICENSE)
+
+### Experimental protocol-only versions
+
+The shipped dependency lock and camera remain the default supported stack. A newer server
+version is not automatically supported just because its release name appears in version metadata.
+For an isolated bot-only port, use a reviewed, build-ready **project-local** npm lock and an
+explicit version/build. For example, a project can prepare a separately pinned pre-release lock
+under `e2e/players-26.4/` (package.json and package-lock.json required) and set:
+
+```toml
+[minecraft]
+version = "26.4"
+[paper]
+build = 71
+min_java = 25
+[players]
+dependency_dir = "e2e/players-26.4"
+[camera]
+enabled = false
+```
+
+This is configuration for an experimental port, not a claim that the stock npm dependencies
+support 26.4. `setup` checks the actual installed exact packet/registry data and both protocol
+and Mineflayer supported-version declarations before opening a server. An alternate lock is
+isolated in a separate content-addressed cache, installed without running package lifecycle
+scripts; private/pre-release packages must be built first and pinned to immutable refs. A
+server-only `up --no-client` does not require bot compatibility. `camera.enabled=false` skips
+client/mod downloads and refuses camera requests; no fake screenshots or downgraded client.
+When using a different genuine camera client version, explicitly pin matching mods with
+`camera.minecraft_version` before enabling it. Each successful version probe still needs real
+local native server smoke, menu and movement tests; the harness's offline test users are not
+substitutes for authenticated user sessions on online-mode servers.
