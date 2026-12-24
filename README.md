@@ -95,7 +95,8 @@ slots are held and whether a second slot would be admitted now.
   without the per-run memory limits or the server's idle memory cap, and `doctor` reports a
   problem.
 - Python 3.11 or newer (`tomllib`)
-- Java 21 or newer
+- Java 21 or newer; `setup` also enforces the minimum PaperMC publishes for the Minecraft version (25
+  for 26.4) and `paper.min_java`
 - Xvfb
 - Mesa's llvmpipe software renderer (the swrast or gallium driver)
 - Node 20 or newer, for the bot host (`lib/players/`) and the mcdev MCP client that talks to
@@ -235,7 +236,7 @@ interaction, movement, signs, books, dialogs, resource packs, and waits are in
 | `restart <run>` | Restart the server with re-copied jars, keeping world and plugin data; every player rejoins |
 | `down <run>` / `down --all` | Stop a run and wait for teardown; prints the peak memory of the run unit and of the server |
 | `gc` | Remove run directories whose unit is gone |
-| `selftest [--client\|--parity]` | A bare run with two bots: commands and each other's chat, a chest both see change, restart, one `shot --do` through the camera. `--client` (`up --client`): console, client chat, screenshot, recording, packet capture, resource reload with a pack, restart. `--parity`: the same chest, inventory, and items through a bot and the real client must print identical `--json` |
+| `selftest [--client\|--parity]` | A bare run with two bots: commands and each other's chat, a chest both see change, restart, one `shot --do` through the camera (skipped when the camera is off or pinned for another version). `--client` (`up --client`): console, client chat, screenshot, recording, packet capture, resource reload with a pack, restart. `--parity`: the same chest, inventory, and items through a bot and the real client must print identical `--json` |
 | `guide [--list] [--section NAME]` | Print the agent guide (`docs/guide.md`) or one section of it |
 
 Global options: `--project <dir>` and `--version`.
@@ -571,6 +572,45 @@ server template.
 - Release: raise `VERSION`, tag `v<VERSION>`, push the tag, then raise each project's
   `e2e/mc-ai-e2e.ref`.
 - `AGENTS.md` holds the rules for agents working on the harness.
+
+## Experimental protocol-only versions
+
+The shipped dependency lock and camera remain the default supported stack. A newer server
+version is not automatically supported just because its release name appears in version metadata.
+For an isolated bot-only port, use a reviewed, build-ready **project-local** npm lock and an
+explicit version/build. [`examples/experimental-26.4`](examples/experimental-26.4/README.md) ships
+one for Minecraft 26.4: copy its `players/` to `e2e/players-26.4/` (package.json and
+package-lock.json required) and merge its `project.toml`, in short:
+
+```toml
+[minecraft]
+version = "26.4"
+[paper]
+build = 71
+min_java = 25
+[server_properties]
+white-list = "false"  # Paper 26.4 generates true, which refuses the bots
+[players]
+dependency_dir = "e2e/players-26.4"
+[camera]
+enabled = false
+```
+
+This is configuration for an experimental port, not a claim that the stock npm dependencies
+support 26.4. `setup` checks the actual installed exact packet/registry data and both protocol
+and Mineflayer supported-version declarations before opening a server. An alternate lock is
+isolated in a separate content-addressed cache, installed without running package lifecycle
+scripts; private/pre-release packages must be built first and pinned to immutable URLs (`file:`
+dependencies are refused). A
+server-only `up --no-client` does not require bot compatibility; `player <run> add` is refused there
+when the bots cannot speak the version. `camera.enabled=false` skips
+client/mod downloads and refuses camera requests; no fake screenshots or downgraded client. The same
+happens when `minecraft.version` differs from `camera.minecraft_version`: `setup` says so and leaves
+the camera out, and bot players work as usual.
+When using a different genuine camera client version, explicitly pin matching mods with
+`camera.minecraft_version` before enabling it. Each successful version probe still needs real
+local native server smoke, menu and movement tests; the harness's offline test users are not
+substitutes for authenticated user sessions on online-mode servers.
 
 ## License
 

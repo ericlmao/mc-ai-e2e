@@ -1,0 +1,16 @@
+[minecraft]
+version = "26.4"
+[paper]
+build = 71
+min_java = 25
+heap = "1G"
+template_heap = "1G"
+[server_properties]
+# Paper 26.4 generates white-list=true, which refuses the run's bots. The server is offline-mode and
+# bound to 127.0.0.1.
+white-list = "false"
+[players]
+dependency_dir = "e2e/players-26.4"
+node_heap_mb = 192
+[camera]
+enabled = false

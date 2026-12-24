@@ -1,12 +1,15 @@
 """Idempotent cache installation: tools, Paper, client, and the warm server template."""
 import fcntl
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import time
+import tomllib
 import urllib.parse
 import urllib.request
 
@@ -129,38 +132,103 @@ def install_mcdev(config):
 PLAYERS_SRC = common.LIB_DIR / 'players'
 
 
-def players_key():
-    """The bot host's dependencies are keyed by the tracked lock file: a changed lock installs
-    into a new directory, an unchanged one is reused without network access."""
-    return common.sha256(PLAYERS_SRC / 'package-lock.json')[:16]
+def players_source(config=None):
+    """Either the shipped published lock or an explicitly reviewed project-local profile."""
+    custom = (config or {}).get('players', {}).get('dependency_dir')
+    source = Path(custom) if custom else PLAYERS_SRC
+    for name in ('package.json', 'package-lock.json'):
+        if not (source / name).is_file():
+            raise SystemExit(f'setup: bot dependency profile missing {source / name}')
+    return source
 
 
-def players_dir():
-    return common.cache_home() / 'players' / players_key()
+def players_key(config=None):
+    """Lock-addressed cache; an alternate profile includes its package manifest too."""
+    source = players_source(config)
+    if source == PLAYERS_SRC:
+        return common.sha256(source / 'package-lock.json')[:16]  # preserve the published cache
+    data = (source / 'package.json').read_bytes() + b'\0' + (source / 'package-lock.json').read_bytes()
+    return hashlib.sha256(data).hexdigest()[:16]
 
 
-def players_ok():
-    return (players_dir() / '.mc-ai-e2e-installed').is_file()
+def players_dir(config=None):
+    return common.cache_home() / 'players' / players_key(config)
 
 
-def install_players():
-    """npm ci of lib/players/package.json + package-lock.json into <cache>/players/<lock hash>/."""
-    if players_ok():
+def players_ok(config=None):
+    try:
+        key = players_key(config)
+    except SystemExit:  # no profile, so nothing installed from it; install_players says what is wrong
+        return False
+    stamp = common.cache_home() / 'players' / key / '.mc-ai-e2e-installed'
+    return stamp.is_file() and stamp.read_text().strip() == key
+
+
+def local_dependencies(source):
+    """Packages of a lock that npm would take from the profile directory (file: and links)."""
+    packages = common.read_json(source / 'package-lock.json', {}).get('packages', {})
+    return sorted(name.rsplit('node_modules/', 1)[-1] for name, p in packages.items()
+                  if p.get('link') or str(p.get('resolved', '')).startswith('file:'))
+
+
+def install_players(config=None):
+    """npm ci of the chosen immutable lock into an isolated cache; custom profiles are opt-in."""
+    if players_ok(config):
         return
-    dest = players_dir()
+    source, dest = players_source(config), players_dir(config)
+    local = local_dependencies(source)
+    if local:  # only the two files are copied and hashed, so npm would not find these
+        raise SystemExit(f'setup: {source / "package-lock.json"} has local dependencies ({", ".join(local)}); '
+                         'pin a registry version or an immutable URL')
     part = dest.with_name(dest.name + '.part')
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir(parents=True)
     for name in ('package.json', 'package-lock.json'):
-        shutil.copy2(PLAYERS_SRC / name, part / name)
+        shutil.copy2(source / name, part / name)
     npm = ['npm', 'ci', '--no-audit', '--no-fund', '--omit=dev', '--prefix', str(part)]
+    # Prerelease dependencies must be build-ready. Do not silently execute
+    # custom package install scripts or change the configured lock.
+    if source != PLAYERS_SRC:
+        npm.insert(2, '--ignore-scripts')
     if shutil.which('t3-build'):
         npm = ['t3-build', *npm]
-    say(f'installing the bot players\' dependencies (lock {players_key()})')
+    say(f'installing the bot players\' dependencies (lock {players_key(config)})')
     subprocess.run(npm, check=True, cwd=part)
-    (part / '.mc-ai-e2e-installed').write_text(players_key() + '\n')
+    (part / '.mc-ai-e2e-installed').write_text(players_key(config) + '\n')
     shutil.rmtree(dest, ignore_errors=True)
     os.replace(part, dest)
+
+
+def player_compatibility(config):
+    """Inspect actual installed version support, not a version-label-only match."""
+    root = players_dir(config)
+    version = config['minecraft']['version']
+    if not players_ok(config):
+        return False, f'bot dependency lock {players_key(config)} not installed'
+    try:
+        result = subprocess.run(['node', str(PLAYERS_SRC / 'check-version.cjs'), str(root), version],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f'bot capability probe could not run: {e}'
+    detail = result.stdout.strip() or result.stderr.strip() or 'bot capability probe returned no detail'
+    return result.returncode == 0, detail
+
+
+def camera_compatibility(config):
+    camera = config['camera']
+    if not camera.get('enabled', True):
+        return False, 'camera disabled for this run (bot-only)'
+    with open(common.BASE_CONFIG, 'rb') as f:
+        base = tomllib.load(f)
+    stock = base['camera']['minecraft_version']
+    version = config['minecraft']['version']
+    pinned = camera.get('minecraft_version', stock)
+    if version != pinned:
+        return False, f'camera mods pinned for {pinned}, not {version}; disable camera or pin matching client mods'
+    if version != stock and any(config['tools'][name]['sha256'] == base['tools'][name]['sha256']
+                                for name in CAMERA_MODS):
+        return False, f'camera version {version} still uses a stock {stock} mod pin; pin every compatible mod'
+    return True, f'camera explicitly configured for {version}'
 
 
 def resolve_paper_build(config):
@@ -182,6 +250,17 @@ def resolve_paper_build(config):
         if build.isdigit() and (paper_dir(config) / f'paper-{build}.jar').is_file():
             return int(build), None, None
         raise SystemExit(f'setup: cannot resolve Paper build {build}: {e}')
+
+
+def published_java_minimum(config):
+    """The Java version PaperMC requires for the Minecraft version; None when its API does not say."""
+    url = config['paper']['api'].split('/builds/')[0].format(mc=config['minecraft']['version'], build='')
+    try:
+        request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return int(json.load(response)['version']['java']['version']['minimum'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def paper_dir(config):
@@ -211,14 +290,30 @@ def install_paper(config, refresh=False):
         jar = paper_dir(config) / f'paper-{build}.jar'
         if url:
             fetch(url, jar, sha)
+        java_minimum = ((published_java_minimum(config) if url else None)
+                        or common.read_json(resolved_path(config), {}).get('java_minimum'))
         rec = {'requested': str(config['paper']['build']), 'build': build,
-               'sha256': sha or common.sha256(jar), 'url': url, 'resolved_at': time.strftime('%FT%T%z')}
+               'sha256': sha or common.sha256(jar), 'url': url, 'resolved_at': time.strftime('%FT%T%z'),
+               'java_minimum': java_minimum}
         common.write_json(resolved_path(config), rec)
     return rec['build'], paper_dir(config) / f'paper-{rec["build"]}.jar', rec
 
 
 def java():
     return shutil.which('java') or '/usr/bin/java'
+
+
+def java_compatibility(config):
+    """Compare the host's Java with paper.min_java and the minimum install_paper recorded."""
+    published = common.read_json(resolved_path(config), {}).get('java_minimum')
+    wanted = max(int(config['paper'].get('min_java', 21)), int(published or 0))
+    try:
+        result = subprocess.run([java(), '-version'], capture_output=True, text=True, timeout=10)
+        m = re.search(r'version "(\d+)', result.stdout + result.stderr)
+        actual = int(m.group(1)) if m else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        actual = 0
+    return actual >= wanted, f'Java {actual or "unavailable"}; requires Java {wanted}+'
 
 
 def client_main():
@@ -343,13 +438,21 @@ def build_template(config, build, jar, force=False):
     return dest
 
 
-def setup(config, quiet_if_ready=False, refresh=False):
-    """Install everything; return {'paper_build', 'paper_jar', 'template', 'paper'}. Serialised by
-    flock. Without refresh, a complete cache is used as is: no API call and no download."""
+def setup(config, quiet_if_ready=False, refresh=False, need_players=True):
+    """Install everything; return {'paper_build', 'paper_jar', 'template', 'paper', 'players_lock',
+    'players_modules', 'players_problem'}. Serialised by flock. Without refresh, a complete cache is
+    used as is: no API call and no download.
+
+    A camera whose mods do not match the Minecraft version is left out: bots do not need it, and
+    whatever asks for the camera is refused. need_players=False (a server-only run) reports bots
+    that cannot speak the version as 'players_problem' instead of failing."""
     home = common.cache_home()
     problem = common.cache_home_problem(home)
     if problem:
         raise SystemExit(f'setup: {problem}')
+    ok, detail = java_compatibility(config)
+    if not ok:
+        raise SystemExit(f'setup: {detail}')
     home.mkdir(parents=True, exist_ok=True)
     with open(home / '.setup.lock', 'w') as lock:
         try:
@@ -357,43 +460,61 @@ def setup(config, quiet_if_ready=False, refresh=False):
         except BlockingIOError:
             say('another setup is running; waiting for it')
             fcntl.flock(lock, fcntl.LOCK_EX)
-        install_binary(config, 'portablemc', '/portablemc')
-        install_binary(config, 'ffmpeg', '/ffmpeg')
-        for name in CAMERA_MODS:
-            tool = config['tools'][name]
-            fetch(tool['url'], mod_jar(config, name), tool.get('sha256'), tool.get('seed'))
-        install_mcdev(config)
-        install_players()
+        with_camera, detail = camera_compatibility(config)
+        if not with_camera and not quiet_if_ready:
+            say(f'camera not installed, bot players only: {detail}')
+        # Also for a server-only run: `player add` may give it a bot later.
+        install_players(config)
+        ok, detail = player_compatibility(config)
+        players_problem = None if ok else f'exact bot protocol unavailable: {detail}'
+        if players_problem and need_players:
+            raise SystemExit(f'setup: {players_problem}')
+        if with_camera:
+            install_binary(config, 'portablemc', '/portablemc')
+            install_binary(config, 'ffmpeg', '/ffmpeg')
+            for name in CAMERA_MODS:
+                tool = config['tools'][name]
+                fetch(tool['url'], mod_jar(config, name), tool.get('sha256'), tool.get('seed'))
+            install_mcdev(config)
         if refresh:
             from . import slots
             held = slots.describe_holders(max(1, int(config['limits']['slots'])))
             if held:  # runs symlink libraries/ and versions/ from the template being replaced
                 raise SystemExit(f'setup --refresh: stop the running runs first ({held})')
+        resolving = refresh or cached_paper(config) is None
         build, jar, rec = install_paper(config, refresh)
-        install_client(config)
-        install_mappings(config)
+        if resolving:  # PaperMC's own Java minimum is known only now
+            ok, detail = java_compatibility(config)
+            if not ok:
+                raise SystemExit(f'setup: Paper {config["minecraft"]["version"]}: {detail}')
+        if with_camera:
+            install_client(config)
+            install_mappings(config)
         template = build_template(config, build, jar, force=refresh)
     if not quiet_if_ready:
         say(f'ready: paper {build} (resolved {rec["resolved_at"]} from {rec["requested"]!r}), '
             f'template {template}')
-    return {'paper_build': build, 'paper_jar': str(jar), 'template': str(template), 'paper': rec}
+    return {'paper_build': build, 'paper_jar': str(jar), 'template': str(template), 'paper': rec,
+            'players_lock': players_key(config), 'players_modules': str(players_dir(config)),
+            'players_problem': players_problem}
 
 
 def ready_state(config):
     """Cheap check used by doctor/up: (ok, missing items)."""
     home, missing = common.cache_home(), []
-    for name in ('portablemc', 'ffmpeg'):
-        if not (home / 'bin' / name).is_file():
-            missing.append(f'bin/{name}')
-    missing += [f'mods/{name}' for name in CAMERA_MODS if not mod_jar(config, name).is_file()]
-    if not mcdev_ok(config):
-        missing.append('mcdev')
-    if not players_ok():
+    if camera_compatibility(config)[0]:  # otherwise setup leaves the camera out
+        for name in ('portablemc', 'ffmpeg'):
+            if not (home / 'bin' / name).is_file():
+                missing.append(f'bin/{name}')
+        missing += [f'mods/{name}' for name in CAMERA_MODS if not mod_jar(config, name).is_file()]
+        if not mcdev_ok(config):
+            missing.append('mcdev')
+        if not list(client_main().glob('.mc-ai-e2e-installed-*')):
+            missing.append('client-main')
+        if not client_mappings(config).is_file():
+            missing.append('mappings')
+    if not players_ok(config):
         missing.append('players')
-    if not list(client_main().glob('.mc-ai-e2e-installed-*')):
-        missing.append('client-main')
-    if not client_mappings(config).is_file():
-        missing.append('mappings')
     if not list((home / 'server-template').glob(f'{config["minecraft"]["version"]}-*/{TEMPLATE_STAMP}')):
         missing.append('server-template')
     return not missing, missing

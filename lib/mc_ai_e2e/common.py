@@ -121,6 +121,18 @@ def load_config(project=None):
         if path.is_file():
             with open(path, 'rb') as f:
                 config = merge(config, tomllib.load(f))
+    deps = config.get('players', {}).get('dependency_dir')
+    if deps:
+        # Snapshot absolute explicit project-scoped source so a detached supervisor never
+        # resolves a prerelease lock against its different working directory.
+        if project is None:  # set in the host file: a project profile means nothing outside one
+            config['players']['dependency_dir'] = ''
+            return config
+        root = Path(project).resolve()
+        source = (root / Path(deps).expanduser()).resolve()
+        if not source.is_relative_to(root):
+            raise SystemExit('players.dependency_dir must be inside the project root')
+        config['players']['dependency_dir'] = str(source)
     return config
 
 

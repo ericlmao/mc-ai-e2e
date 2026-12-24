@@ -149,7 +149,7 @@ mc-ai-e2e reload R [--pack build/pack.zip]       # F3+T; --pack: your pack (dir 
 | `hover R <slot>` | Camera: pointer over a menu slot so its tooltip shows |
 | `mc R <tool> ['<json>'] ...` / `mc R --list` | Camera: call an mcdev client tool (`mc_block_details`, `mc_nearby_entities`, `mc_execute`, ...); `--list` names them |
 | `setup` / `doctor` | Install tools, Paper, client, template (`up` does it on first use) / check the host; exit 1 on a problem |
-| `selftest [--client\|--parity]` | Two bots (chat, a shared chest, restart, one picture); `--client`: `up --client` (also packets, reload); `--parity`: bot and camera print the same |
+| `selftest [--client\|--parity]` | Two bots (chat, a shared chest, restart, one picture unless the camera is off); `--client`: `up --client` (also packets, reload); `--parity`: bot and camera print the same |
 | `guide [--list] [--section NAME]` | This guide |
 
 ## Recipes
