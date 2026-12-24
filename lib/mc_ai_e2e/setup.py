@@ -190,8 +190,11 @@ def player_compatibility(config):
     version = config['minecraft']['version']
     if not players_ok(config):
         return False, f'bot dependency lock {players_key(config)} not installed'
-    result = subprocess.run(['node', str(PLAYERS_SRC / 'check-version.cjs'), str(root), version],
-                            capture_output=True, text=True, timeout=30)
+    try:
+        result = subprocess.run(['node', str(PLAYERS_SRC / 'check-version.cjs'), str(root), version],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f'bot capability probe could not run: {e}'
     detail = result.stdout.strip() or result.stderr.strip() or 'bot capability probe returned no detail'
     return result.returncode == 0, detail
 
@@ -403,9 +406,14 @@ def build_template(config, build, jar, force=False):
     return dest
 
 
-def setup(config, quiet_if_ready=False, refresh=False, with_players=True):
-    """Install selected server/bot/camera capabilities; return {'paper_build', 'paper_jar', 'template', 'paper'}. Serialised by
-    flock. Without refresh, a complete cache is used as is: no API call and no download."""
+def setup(config, quiet_if_ready=False, refresh=False, need_players=True):
+    """Install everything; return {'paper_build', 'paper_jar', 'template', 'paper', 'players_lock',
+    'players_modules', 'players_problem'}. Serialised by flock. Without refresh, a complete cache is
+    used as is: no API call and no download.
+
+    A camera whose mods do not match the Minecraft version is left out: bots do not need it, and
+    whatever asks for the camera is refused. need_players=False (a server-only run) reports bots
+    that cannot speak the version as 'players_problem' instead of failing."""
     home = common.cache_home()
     problem = common.cache_home_problem(home)
     if problem:
@@ -420,17 +428,16 @@ def setup(config, quiet_if_ready=False, refresh=False, with_players=True):
         except BlockingIOError:
             say('another setup is running; waiting for it')
             fcntl.flock(lock, fcntl.LOCK_EX)
-        camera_enabled = config['camera'].get('enabled', True) and with_players
-        if camera_enabled:
-            ok, detail = camera_compatibility(config)
-            if not ok:
-                raise SystemExit(f'setup: {detail}')
-        if with_players:
-            install_players(config)
-            ok, detail = player_compatibility(config)
-            if not ok:
-                raise SystemExit(f'setup: exact bot protocol unavailable: {detail}')
-        if camera_enabled:
+        with_camera, detail = camera_compatibility(config)
+        if not with_camera and not quiet_if_ready:
+            say(f'camera not installed, bot players only: {detail}')
+        # Also for a server-only run: `player add` may give it a bot later.
+        install_players(config)
+        ok, detail = player_compatibility(config)
+        players_problem = None if ok else f'exact bot protocol unavailable: {detail}'
+        if players_problem and need_players:
+            raise SystemExit(f'setup: {players_problem}')
+        if with_camera:
             install_binary(config, 'portablemc', '/portablemc')
             install_binary(config, 'ffmpeg', '/ffmpeg')
             for name in CAMERA_MODS:
@@ -443,7 +450,7 @@ def setup(config, quiet_if_ready=False, refresh=False, with_players=True):
             if held:  # runs symlink libraries/ and versions/ from the template being replaced
                 raise SystemExit(f'setup --refresh: stop the running runs first ({held})')
         build, jar, rec = install_paper(config, refresh)
-        if camera_enabled:
+        if with_camera:
             install_client(config)
             install_mappings(config)
         template = build_template(config, build, jar, force=refresh)
@@ -451,17 +458,14 @@ def setup(config, quiet_if_ready=False, refresh=False, with_players=True):
         say(f'ready: paper {build} (resolved {rec["resolved_at"]} from {rec["requested"]!r}), '
             f'template {template}')
     return {'paper_build': build, 'paper_jar': str(jar), 'template': str(template), 'paper': rec,
-            'players_lock': players_key(config) if with_players else None,
-            'players_modules': str(players_dir(config)) if with_players else None}
+            'players_lock': players_key(config), 'players_modules': str(players_dir(config)),
+            'players_problem': players_problem}
 
 
 def ready_state(config):
     """Cheap check used by doctor/up: (ok, missing items)."""
     home, missing = common.cache_home(), []
-    if config['camera'].get('enabled', True):
-        ok, detail = camera_compatibility(config)
-        if not ok:
-            missing.append(detail)
+    if camera_compatibility(config)[0]:  # otherwise setup leaves the camera out
         for name in ('portablemc', 'ffmpeg'):
             if not (home / 'bin' / name).is_file():
                 missing.append(f'bin/{name}')

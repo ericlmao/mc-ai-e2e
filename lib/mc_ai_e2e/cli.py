@@ -335,7 +335,7 @@ def create_run(a):
     jars, overlays, extras = collect_plugins(a, setup, project, config)
     config['paper']['heap'], config['paper']['memory_high'], memory_line = \
         server_memory(config, extras.pop('module_memory'))
-    info = setup.setup(config, quiet_if_ready=True, with_players=bool(plan))
+    info = setup.setup(config, quiet_if_ready=True, need_players=bool(plan))
     run_id = common.new_run_id()
     run_dir = common.runs_dir() / run_id
     for sub in ('tmp', 'requests'):
@@ -349,6 +349,7 @@ def create_run(a):
              'git': identity,
              'paper_build': info['paper_build'], 'paper': info['paper'], 'template': info['template'],
              'players_lock': info.get('players_lock'), 'players_modules': info.get('players_modules'),
+             'players_problem': info.get('players_problem'),
              'run_dir': str(run_dir), 'evidence_dir': str(evidence), 'pids': {},
              'server_memory': memory_line,
              'timings': {'created': common.now()},

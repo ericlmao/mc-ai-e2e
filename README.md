@@ -590,6 +590,8 @@ version = "26.4"
 [paper]
 build = 71
 min_java = 25
+[server_properties]
+white-list = "false"  # Paper 26.4 generates true, which refuses the bots
 [players]
 dependency_dir = "e2e/players-26.4"
 [camera]
@@ -601,8 +603,11 @@ support 26.4. `setup` checks the actual installed exact packet/registry data and
 and Mineflayer supported-version declarations before opening a server. An alternate lock is
 isolated in a separate content-addressed cache, installed without running package lifecycle
 scripts; private/pre-release packages must be built first and pinned to immutable refs. A
-server-only `up --no-client` does not require bot compatibility. `camera.enabled=false` skips
-client/mod downloads and refuses camera requests; no fake screenshots or downgraded client.
+server-only `up --no-client` does not require bot compatibility; `player <run> add` is refused there
+when the bots cannot speak the version. `camera.enabled=false` skips
+client/mod downloads and refuses camera requests; no fake screenshots or downgraded client. The same
+happens when `minecraft.version` differs from `camera.minecraft_version`: `setup` says so and leaves
+the camera out, and bot players work as usual.
 When using a different genuine camera client version, explicitly pin matching mods with
 `camera.minecraft_version` before enabling it. Each successful version probe still needs real
 local native server smoke, menu and movement tests; the harness's offline test users are not

@@ -3,7 +3,7 @@
 This is an opt-in prerelease dependency profile, not a change to the default published 1.21.11 stack. For a project using Java 25:
 
 1. Copy `players/` from this directory into your project's `e2e/players-26.4/`.
-2. Copy/merge this directory's `project.toml` into your project's `e2e/env/project.toml`.
+2. Copy/merge this directory's `project.toml` into your project's `e2e/env/project.toml`. Keep `white-list = "false"`: Paper 26.4 turns the whitelist on by default, which would refuse the bots.
 3. Run `mc-ai-e2e --project <project> setup`, then `doctor`. The exact configured dependency lock is installed in a separate cache; no camera/client downloads are needed for bot-only runs.
 4. On a host with working local Unix-domain sockets, start `mc-ai-e2e --project <project> up --name 26.4-probe`. The harness always runs its own isolated offline-mode loopback Paper server. Do not use any outside or online-mode server for this synthetic test. Use `down <run>` when finished. Genuine authenticated account admission and resource-pack acceptance must still be tested separately on an explicitly authorized online-mode private server.
 

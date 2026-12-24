@@ -579,6 +579,8 @@ class Supervisor:
     def ctl_player_add(self, req, send):
         if self.state['state'] not in USABLE:
             raise RunFailed(f'run is {self.state["state"]}, not ready')
+        if self.state.get('players_problem'):
+            raise RunFailed(f'this run cannot take bot players: {self.state["players_problem"]}')
         try:
             name = players.check_name(req.get('name'))
         except players.PlayerError as e:
